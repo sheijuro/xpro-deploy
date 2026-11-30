@@ -3473,13 +3473,14 @@ begin_change() {
     fi
     was_panel=n; was_nginx=n; was_enabled=n
     systemctl is-active --quiet x-ui && was_panel=y
-    systemctl is-enabled --quiet x-ui && was_enabled=y
+    systemctl is-enabled --quiet x-ui 2>/dev/null && was_enabled=y
     systemctl is-active --quiet nginx && was_nginx=y
     if [[ ! -d /etc/x-ui ]]; then touch "$change_dir/no-data" || return 1; fi
     mkdir "$change_dir/files" || return 1
     for path in "${change_paths[@]}"; do
         if [[ -e "$path" || -L "$path" ]]; then
-            cp -a --parents -- "$path" "$change_dir/files" || return 1
+            mkdir -p -- "$change_dir/files$(dirname "$path")" &&
+                cp -a -- "$path" "$change_dir/files$path" || return 1
         fi
     done
     if [[ -f "$XUIDB" ]]; then backup_db "$change_dir/db" || return 1; fi
@@ -3523,7 +3524,7 @@ finish_change() {
         if [[ -n "${release_stage:-}" ]]; then
             systemctl daemon-reload || exit 1
             if [[ $was_enabled == y ]]; then systemctl enable x-ui || exit 1
-            elif systemctl is-enabled --quiet x-ui; then systemctl disable x-ui || exit 1; fi
+            elif systemctl is-enabled --quiet x-ui 2>/dev/null; then systemctl disable x-ui || exit 1; fi
         fi
         if [[ $was_nginx == y ]]; then nginx -t && systemctl reload-or-restart nginx || exit 1
         elif systemctl is-active --quiet nginx; then systemctl stop nginx || exit 1; fi
