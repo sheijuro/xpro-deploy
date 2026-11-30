@@ -2,7 +2,7 @@
 
 [Русский](README.md) | **English**
 
-![version](https://img.shields.io/badge/version-1.5.0-blue) ![platform](https://img.shields.io/badge/Debian%20%7C%20Ubuntu-supported-success)
+![version](https://img.shields.io/badge/version-1.6.0-blue) ![platform](https://img.shields.io/badge/Debian%20%7C%20Ubuntu-supported-success)
 
 An interactive bash script that installs and manages [3x-ui](https://github.com/MHSanaei/3x-ui) on Debian and Ubuntu.
 
@@ -12,6 +12,12 @@ All external traffic goes through a single port — 443. Nginx routes it by SNI 
 
 ```bash
 wget -4 -O xpro.sh https://raw.githubusercontent.com/sheijuro/xpro-deploy/main/xpro.sh && sudo bash xpro.sh
+```
+
+To install exactly the latest published release instead of the current file in the repository:
+
+```bash
+wget -4 -O xpro.sh https://github.com/sheijuro/xpro-deploy/releases/latest/download/xpro.sh && sudo bash xpro.sh
 ```
 
 After the first run the menu is available from anywhere:
@@ -29,22 +35,24 @@ The interface language (English or Russian) is chosen on the first run and can b
 - 🔒 **One port exposed.** Only SSH, 443 and, if you choose so, 80 are open. Connection ports are unreachable from outside even with the firewall off.
 - 🧩 **Flexible connections.** VLESS and Trojan over TCP, gRPC or XHTTP with Reality; TCP with its own TLS certificate; VLESS, Trojan and Shadowsocks over WebSocket, gRPC or XHTTP with TLS on the main domain.
 - ➕ **As many connections as you need.** Add, change and delete them from the menu, no manual Nginx editing.
+- 🌐 **Domains and certificates under control.** See what each domain is used for, where its DNS points and when its certificate expires. Unused domains are removed from the menu, and after a connection is deleted the script offers to remove its domain.
 - 🔗 **Panel and subscription without ports in the URL.** HTTPS only, behind a secret path: `https://domain/secret-path/`.
 - ✅ **Availability check.** After installation the script checks the panel, the dashboard and the subscription — directly and through Nginx — and shows what works and what does not.
-- 🚀 **Fast 3x-ui download.** When GitHub is slow, the script switches to mirrors and resumes from the same point. A file from a mirror is accepted only if its SHA-256 checksum matches the one published by GitHub.
-- 📜 **Let's Encrypt certificates** with automatic renewal.
+- 🩺 **Nginx configuration checks.** The script runs `nginx -t` before applying changes. A running Nginx reloads its configuration. If applying changes fails, the script restores the saved configuration.
+- 🚀 **Verified 3x-ui downloads.** The archive is downloaded to a private directory and accepted only if its size and SHA-256 match. The script tries mirrors when GitHub is slow and retries from scratch when the server rejects resume requests.
+- 📜 **Let's Encrypt certificates.** Certbot issues and renews them using HTTP-01 and webroot. A running Nginx keeps serving port 443. After renewal, the deploy hook checks and reloads the configuration.
 - 🎭 **Decoy websites.** 25 built-in pages, nothing is downloaded from the internet. Every domain of the server gets its own page with its own name — two domains never look like the same site. Change them from the menu one by one or all at once, or install your own HTML.
 - 👥 **Client management from the terminal.** Add and remove clients without opening the web panel.
-- 🔄 **Safe updates.** The script, system packages and the panel are updated from the menu; your data is not touched.
-- 🛡️ **Fail2ban.** Protects SSH and the website; port 443 is never banned, so VPN clients are not affected. Installs with or without the web dashboard.
+- 🔄 **Updates from the menu.** The script is replaced atomically after validation. Panel releases are staged before switching, and a failed switch restores the previous files and SQLite snapshot.
+- 🛡️ **Fail2ban.** The bundled rules protect SSH and HTTP on port 80. The xpro web jails exclude port 443. Whitelist changes are synchronized with `ignoreip`.
 - 📊 **Fail2ban dashboard.** Ban statistics in an OLED Black style behind a secret path, with no extra open port.
-- 🌍 **GeoIP protection and whitelist.** The panel and dashboard open only from the allowed country and from trusted addresses. VPN and subscriptions stay reachable from any country.
-- 🕵️ **Fallback to the website.** TCP+TLS connections (Vision included) serve the decoy site to outsiders instead of dropping the connection.
-- 🚪 **Port 80, your choice.** Keep it open with a redirect to HTTPS, or closed — then it is opened only while certificates are issued or renewed.
+- 🌍 **GeoIP protection and whitelist.** The panel and dashboard are available from the allowed country or a trusted IPv4 address. VPN and subscriptions stay reachable from any country.
+- 🕵️ **Fallback to the website.** Separate loopback vhosts for the Reality target and TCP+TLS fallback, including Vision, serve only the decoy site.
+- 🚪 **Port 80, your choice.** Open mode redirects HTTP to HTTPS. Closed mode adds a temporary rule for HTTP-01, which the post-hook removes.
 - 🔏 **Encrypted DNS.** DNS over TLS for the system as a separate menu item, rolled back automatically if the host blocks it.
 - 🧯 **Mistake protection.** Irreversible actions require typing the word `yes`; a second simultaneous menu session is blocked.
 - 🏳️ **Flag names.** A flag emoji is added by country: `🇫🇮 Finland`.
-- 🌐 **Two languages.** English and Russian interface.
+- 🌐 **Two languages.** The menu and installed dashboard switch between Russian and English.
 - ⌨️ **The `xpro` command.** The script installs itself into the system on the first run.
 
 ## 📋 Requirements
@@ -86,7 +94,17 @@ Before 3x-ui is installed, item 1 is "Install 3x-ui from scratch" and item 2 is 
 | 14 | Reinstall 3x-ui from scratch |
 | 15 | Full removal of everything |
 
-Updates do not touch your data: the 3x-ui database, Nginx and Fail2ban configs and certificates stay as they are. A new script version is checked on request under "Updates", not on every start.
+Connections in the menu are numbered in order (1, 2, 3…), even if their IDs in the panel database have gaps after deletions.
+
+## 🔄 Updates
+
+The check runs on request: main menu → "Update the system and script" → item 1. The script compares itself with the file in the repository:
+
+- a higher version number — a **new version** is offered;
+- the same number but a changed file — a **fix** is offered;
+- the same file — there is nothing to update.
+
+After confirmation, the script atomically installs the same file it downloaded and validated. The previous command is saved as `/usr/local/bin/xpro.bak`. A panel update stages the release before stopping the service, then checks the SQLite migration and the Xray TCP listeners.
 
 ## 🔌 Connection types
 
@@ -109,7 +127,7 @@ Internet ──443──> Nginx (stream, SNI)
           └─ /         → decoy website
 ```
 
-The GeoIP check applies to the panel and the dashboard only. Subscriptions and VPN connections are never affected.
+GeoIP applies to the public panel and dashboard routes. Subscriptions and VPN routes are available regardless of country. Separate internal vhosts serve the decoy site for the Reality target and TCP+TLS fallback.
 
 ## ⚠️ Important
 
@@ -117,6 +135,7 @@ The GeoIP check applies to the panel and the dashboard only. Subscriptions and V
 - 🌍 With GeoIP protection on, the panel will not open from another country unless your IP is whitelisted. You can turn it off over SSH: `sudo xpro` → Server settings → GeoIP.
 - 🔑 Logins and passwords saved at installation and when changed from the menu are stored in `/root/xpro-summary.txt` and shown by item 1. Passwords are masked by default.
 - 🙈 Links to the panel and the dashboard are not printed in the menu header — the secret paths are visible only in item 1.
+- 🩺 If the script replaced `nginx.conf`, the previous file is kept next to it: `/etc/nginx/nginx.conf.xpro-bak.<number>`.
 - 🧹 After changing the decoy site your browser may keep showing the previous page from its cache. Reload with Ctrl+Shift+R or open it in a private window.
 - 🔄 An installation made by version 1.0.0 is not recognised: file names on the server have changed. Remove the old installation and install again.
 

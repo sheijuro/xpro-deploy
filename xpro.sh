@@ -34,7 +34,7 @@ export LC_ALL=C.UTF-8
 set -uo pipefail
 
 # ─── Константы ───────────────────────────────────────────────────────────────
-XPRO_VERSION="1.5.1"     # номер версии: показывается в шапке меню, совпадает с тегом релиза на GitHub
+XPRO_VERSION="1.6.0"     # номер версии: показывается в шапке меню, совпадает с тегом релиза на GitHub
 XUIDB="/etc/x-ui/x-ui.db"
 XUI_DIR="/usr/local/x-ui"
 STATE_DIR="/etc/xpro"
@@ -84,6 +84,7 @@ SITES_MAP="${STATE_DIR}/sites.map"      # строки вида «домен<TAB
 # ─── Вывод ───────────────────────────────────────────────────────────────────
 # Язык интерфейса: ru | en. Выбор сохраняется в файле и переживает переустановку.
 XLANG="ru"
+ESC=$'\e'
 LANG_FILE="/etc/xpro-lang"
 
 # L "русский" "english" — строка на текущем языке (если перевода нет, остаётся русский)
@@ -97,18 +98,18 @@ say() {
     local s re_item='^([[:space:]]*)(\[[0-9]+\]|\[[a-zA-Z]\]|[0-9]+\))(.*)$' re_head='^([[:space:]]*)(──.*──)[[:space:]]*$'
     s=$(L "$@")
     if [[ $s =~ $re_item ]]; then
-        s="${BASH_REMATCH[1]}\e[1;32m${BASH_REMATCH[2]}\e[0m${BASH_REMATCH[3]}"
+        s="${BASH_REMATCH[1]}${ESC}[1;32m${BASH_REMATCH[2]}${ESC}[0m${BASH_REMATCH[3]}"
     elif [[ $s =~ $re_head ]]; then
-        s="${BASH_REMATCH[1]}\e[1;32m${BASH_REMATCH[2]}\e[0m"
+        s="${BASH_REMATCH[1]}${ESC}[1;32m${BASH_REMATCH[2]}${ESC}[0m"
     fi
-    echo -e "$s"
+    printf '%s\n' "$s"
 }
 
 # Все сообщения принимают два аргумента: русский текст и английский
-msg_ok()  { echo -e "\e[1;32m[OK]\e[0m $(L "$@")"; }
-msg_inf() { echo -e "\e[1;34m[..]\e[0m $(L "$@")"; }
-msg_wrn() { echo -e "\e[1;33m[!!]\e[0m $(L "$@")"; }
-die()     { echo -e "\e[1;31m[$(L "ОШИБКА" "ERROR")]\e[0m $(L "$@")" >&2; exit 1; }
+msg_ok()  { printf '%s\n' "${ESC}[1;32m[OK]${ESC}[0m $(L "$@")"; }
+msg_inf() { printf '%s\n' "${ESC}[1;34m[..]${ESC}[0m $(L "$@")"; }
+msg_wrn() { printf '%s\n' "${ESC}[1;33m[!!]${ESC}[0m $(L "$@")"; }
+die()     { printf '%s\n' "${ESC}[1;31m[$(L "ОШИБКА" "ERROR")]${ESC}[0m $(L "$@")" >&2; exit 1; }
 
 load_lang() {
     [[ -f "$LANG_FILE" ]] || return 1
@@ -122,19 +123,33 @@ choose_lang() {
     echo "  Язык / Language:"
     say "    1) Русский"
     say "    2) English"
-    read -rp "  [1]: " c
+    read -rp "  [1]: " c || input_closed
     case "$c" in 2) XLANG="en" ;; *) XLANG="ru" ;; esac
-    echo "$XLANG" > "$LANG_FILE" 2>/dev/null
+    if [[ -f "$DASH_GEN" && -d "$DASH_ROOT/assets" ]]; then
+        dash_write_web_files && dash_write_generator && dash_localize && "$DASH_GEN" || return 1
+    fi
+    printf '%s\n' "$XLANG" > "$LANG_FILE"
 }
 
 # ─── Ввод ────────────────────────────────────────────────────────────────────
 # ask VAR "вопрос" ["значение по умолчанию"]
+decimal_input() {
+    local value="$1"
+    if [[ "$value" =~ ^0+([0-9]+)$ ]]; then value="${BASH_REMATCH[1]}"; fi
+    printf '%s' "$value"
+}
+
+input_closed() {
+    printf '\n%s\n' "$(L "Ввод закрыт. Операция отменена." "Input closed. Operation cancelled.")" >&2
+    exit 130
+}
+
 ask() {
     local __var="$1" __prompt="$2" __def="${3:-}" __ans
     if [[ -n "$__def" ]]; then
-        read -rp "$__prompt [$__def]: " __ans || echo
+        read -rp "$__prompt [$__def]: " __ans || input_closed
     else
-        read -rp "$__prompt: " __ans || echo
+        read -rp "$__prompt: " __ans || input_closed
     fi
     __ans="${__ans:-$__def}"
     __ans="${__ans//[[:cntrl:]]/}"                  # стрелки и прочие управляющие символы — мусор, а не ответ
@@ -170,7 +185,7 @@ confirm_danger() {
 }
 
 # has_table ИМЯ — есть ли таблица в базе панели (набор таблиц зависит от версии 3x-ui)
-has_table() { [[ -n "$(sqlite3 "$XUIDB" "SELECT 1 FROM sqlite_master WHERE type='table' AND name='$1';" 2>/dev/null)" ]]; }
+has_table() { grep -Fxq -- "$1" <<< "$DB_TABLES"; }
 
 # Двуязычные варианты: askl VAR "рус" "eng" [по умолчанию], confirml "рус" "eng" [y|n]
 askl()     { ask "$1" "$(L "$2" "$3")" "${4:-}"; }
@@ -188,12 +203,15 @@ gen_group_id()      { head -c 4096 /dev/urandom | tr -dc 'a-z0-9'    | head -c 1
 # ─── Состояние установки (домены, пути, порты) ───────────────────────────────
 STATE_VARS=(MAIN_DOMAIN REALITY_DOMAIN PANEL_PORT PANEL_PATH SUB_PORT SUB_PATH JSON_PATH PROJECT_NAME F2B_PATH GEOIP_ENABLED PORT80_MODE)
 
-save_state() {
-    local v
-    mkdir -p "$STATE_DIR"
-    for v in "${STATE_VARS[@]}"; do printf '%s=%q\n' "$v" "${!v}"; done > "$STATE_FILE"
-    chmod 600 "$STATE_FILE"
-}
+save_state() (
+    local v tmp
+    umask 077
+    mkdir -p "$STATE_DIR" || return 1
+    tmp=$(mktemp "$STATE_DIR/.state.XXXXXXXX") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    for v in "${STATE_VARS[@]}"; do printf '%s=%q\n' "$v" "${!v}" || return 1; done > "$tmp" &&
+        mv -fT -- "$tmp" "$STATE_FILE"
+)
 
 load_state() {
     [[ -f "$STATE_FILE" ]] || return 1
@@ -209,7 +227,7 @@ require_install() {
         return 1
     fi
     detect_schema
-    init_used
+    init_used || return 1
     return 0
 }
 
@@ -217,16 +235,16 @@ require_install() {
 # Все подключения на 127.0.0.1 в виде JSON-массива (sqlite3 -json на пустой выборке молчит)
 inbounds_json() {
     local out
-    out=$(sqlite3 -json "$XUIDB" \
-        "SELECT id, remark, port, protocol, settings, stream_settings FROM inbounds WHERE listen='127.0.0.1' ORDER BY id;" 2>/dev/null)
+    out=$(sqlite3 -readonly -cmd '.timeout 5000' -json "$XUIDB" \
+        "SELECT id, enable, remark, port, protocol, settings, stream_settings FROM inbounds WHERE listen='127.0.0.1' ORDER BY id;") || return 1
     echo "${out:-[]}"
 }
 
 # Все подключения из базы, включая созданные вручную в веб-панели (для показа и выбора)
 all_inbounds_json() {
     local out
-    out=$(sqlite3 -json "$XUIDB" \
-        "SELECT id, remark, listen, port, protocol, stream_settings FROM inbounds ORDER BY id;" 2>/dev/null)
+    out=$(sqlite3 -readonly -bail -cmd '.timeout 10000' -json "$XUIDB" \
+        "SELECT id, remark, listen, port, protocol, stream_settings FROM inbounds ORDER BY id;") || return 1
     echo "${out:-[]}"
 }
 
@@ -234,15 +252,34 @@ all_inbounds_json() {
 #   reality — подключение, которое nginx stream находит по SNI (Reality или собственный TLS), значение = SNI;
 #   ws / grpc / xhttp — подключение за nginx http на основном домене, значение = путь.
 inbound_routes() {
-    inbounds_json | jq -r '.[]
-        | ((.stream_settings | fromjson?) // {}) as $s
-        | if   $s.security == "reality" then ["reality", .port, ($s.realitySettings.serverNames[0] // "")]
-          elif $s.security == "tls"     then ["reality", .port, ($s.tlsSettings.serverName // "")]
-          elif $s.network  == "ws"      then ["ws",      .port, ($s.wsSettings.path // "")]
-          elif $s.network  == "grpc"    then ["grpc",    .port, ($s.grpcSettings.serviceName // "")]
-          elif $s.network  == "xhttp"   then ["xhttp",   .port, ($s.xhttpSettings.path // "")]
-          else empty end
-        | @tsv'
+    python3 - "$XUIDB" "${1:-0}" "${2:-}" <<'PY'
+import json, sqlite3, sys
+from pathlib import Path
+database, skip, candidate = sys.argv[1:]
+db = sqlite3.connect(Path(database).resolve().as_uri() + '?mode=ro', uri=True, timeout=10)
+rows = list(db.execute("SELECT port,stream_settings FROM inbounds WHERE listen='127.0.0.1' AND enable=1 AND id<>? ORDER BY id", (int(skip),)))
+if candidate:
+    rows.append((1, candidate))
+for port, raw in rows:
+    stream = json.loads(raw)
+    security, net = stream.get('security'), stream.get('network')
+    if security == 'reality':
+        names = stream['realitySettings']['serverNames']
+        if not isinstance(names, list) or not names:
+            sys.exit('Invalid Reality serverNames')
+        kind, values = 'reality', dict.fromkeys(name.lower() for name in names)
+    elif security == 'tls':
+        kind, values = 'reality', [stream['tlsSettings']['serverName'].lower()]
+    elif net in ('ws', 'grpc', 'xhttp'):
+        key = 'serviceName' if net == 'grpc' else 'path'
+        kind, values = net, [stream[net + 'Settings'][key]]
+    else:
+        continue
+    for value in values:
+        if not isinstance(value, str) or not value or any(ord(char) < 32 for char in value):
+            sys.exit('Invalid route')
+        print(kind, port, value, sep='\t')
+PY
 }
 
 # padr ТЕКСТ ШИРИНА — текст, дополненный пробелами до ширины в СИМВОЛАХ.
@@ -275,7 +312,7 @@ list_inbounds() {
         | [.id,
            (.remark | explode | map(if . >= 127462 and . <= 127487 then . - 127397 else . end) | implode),
            .port, .protocol, ($s.network // "?"),
-           (if   $s.security == "reality" then "Reality, SNI " + ($s.realitySettings.serverNames[0] // "?")
+           (if   $s.security == "reality" then "Reality, SNI " + (($s.realitySettings.serverNames // ["?"]) | join(", "))
             elif $s.security == "tls"     then "TLS, SNI " + ($s.tlsSettings.serverName // "?")
             else $via end) + (if .listen != "127.0.0.1" then " " + $ext else "" end)]
         | @tsv')
@@ -290,7 +327,8 @@ pick_inbound() {
     while true; do
         askl __n "$2" "$3"
         [[ -z "$__n" ]] && { msg_inf "Отменено." "Cancelled."; return 1; }
-        if [[ "$__n" =~ ^[0-9]+$ ]] && (( __n >= 1 && __n <= ${#INB_IDS[@]} )); then
+        __n=$(decimal_input "$__n")
+        if [[ "$__n" =~ ^[0-9]{1,9}$ ]] && (( __n >= 1 && __n <= ${#INB_IDS[@]} )); then
             printf -v "$__v" '%s' "${INB_IDS[$((__n - 1))]}"
             return 0
         fi
@@ -308,11 +346,15 @@ init_used() {
     [[ -n "${PANEL_PORT:-}" ]] && USED_PORTS+=("$PANEL_PORT")
     [[ -n "${SUB_PORT:-}"   ]] && USED_PORTS+=("$SUB_PORT")
     [[ -f "$XUIDB" ]] || return 0
-    local kind port val
+    local kind port val routes
+    routes=$(inbound_routes) || return 1
+    local ports
+    ports=$(sqlite3 -readonly -bail -cmd '.timeout 10000' "$XUIDB" 'SELECT port FROM inbounds') || return 1
+    while read -r port; do [[ -z "$port" ]] || USED_PORTS+=("$port"); done <<< "$ports"
     while IFS=$'\t' read -r kind port val; do
         [[ -n "$port" ]] && USED_PORTS+=("$port")
         [[ "$kind" == reality && -n "$val" ]] && USED_SNI+=("$val")
-    done < <(inbound_routes)
+    done <<< "$routes"
     # Явный успех: без этой строки функция возвращала результат последней проверки в цикле.
     # Если последним в базе шло подключение через nginx (не Reality), она «проваливалась»,
     # и пункты меню «добавить / изменить / удалить подключение» молча ничего не делали.
@@ -342,9 +384,10 @@ gen_free_port() {
 ask_port() {
     local __var="$1" __p
     while true; do
-        read -rp "$2 $(L "(Enter = случайный)" "(Enter = random)"): " __p
+        read -rp "$2 $(L "(Enter = случайный)" "(Enter = random)"): " __p || input_closed
         [[ -z "$__p" ]] && __p=$(gen_free_port)
-        if [[ ! "$__p" =~ ^[0-9]+$ ]] || (( __p < 1 || __p > 65535 )); then
+        __p=$(decimal_input "$__p")
+        if [[ ! "$__p" =~ ^[0-9]{1,5}$ ]] || (( __p < 1 || __p > 65535 )); then
             msg_wrn "Порт должен быть числом 1-65535." "The port must be a number 1-65535."; continue
         fi
         if ! port_is_free "$__p"; then
@@ -568,7 +611,7 @@ gen_reality() {
     keys=$("$XRAY_BIN" x25519) || die "xray x25519 завершился с ошибкой" "xray x25519 failed"
     priv=$(awk '/^Private ?[Kk]ey/{print $NF; exit}'           <<<"$keys")
     pub=$(awk  '/^(Password|Public ?[Kk]ey)/{print $NF; exit}' <<<"$keys")
-    [[ -n "$priv" && -n "$pub" ]] || die "Не удалось разобрать ключи x25519: $keys" "Failed to parse x25519 keys: $keys"
+    [[ -n "$priv" && -n "$pub" ]] || die "Не удалось разобрать ключи x25519" "Failed to parse x25519 keys"
     sids=$(jq -cn '$ARGS.positional' --args \
         "$(openssl rand -hex 8)" "$(openssl rand -hex 8)" "$(openssl rand -hex 4)" "$(openssl rand -hex 2)")
 
@@ -587,7 +630,7 @@ build_stream() {
     if [[ $sec == reality ]]; then
         if [[ -n "$r" ]]; then
             # Сохраняем прежние ключи, чтобы у клиентов менялся только транспорт
-            r=$(jq -c --arg sni "$sni" --arg fp "$FINGERPRINT" '.serverNames=[$sni] | .settings.fingerprint=$fp' <<<"$r")
+            r=$(jq -c --arg sni "$sni" --arg fp "$FINGERPRINT" '.settings.fingerprint=$fp' <<<"$r")
         else
             r=$(gen_reality "$sni")
         fi
@@ -621,9 +664,17 @@ build_stream() {
 
 # Структура БД зависит от версии панели — проверяем фактическую схему
 detect_schema() {
+    local tables columns
+    tables=$(sqlite3 -readonly -bail -cmd '.timeout 10000' "$XUIDB" "SELECT name FROM sqlite_master WHERE type='table';") ||
+        die "Ошибка чтения схемы." "Failed to read database schema."
     HAS_HOSTS=n; HAS_GROUP_ID=n
-    [[ -n "$(sqlite3 "$XUIDB" "SELECT name FROM sqlite_master WHERE type='table' AND name='hosts';")" ]] && HAS_HOSTS=y
-    sqlite3 "$XUIDB" "PRAGMA table_info(hosts);" | grep -w group_id >/dev/null && HAS_GROUP_ID=y
+    if grep -Fxq hosts <<< "$tables"; then
+        HAS_HOSTS=y
+        columns=$(sqlite3 -readonly -bail -cmd '.timeout 10000' "$XUIDB" "SELECT name FROM pragma_table_info('hosts');") ||
+            die "Ошибка чтения hosts." "Failed to inspect hosts."
+        grep -Fxq group_id <<< "$columns" && HAS_GROUP_ID=y
+    fi
+    DB_TABLES="$tables"
     return 0
 }
 
@@ -648,11 +699,9 @@ set_host() {              # INBOUND_ID SEC SNI NET
         if [[ "${4:-}" == ws ]]; then alpn='["http/1.1"]'; else alpn='["h2","http/1.1"]'; fi
     fi
     [[ $HAS_GROUP_ID == y ]] && { gid_col='group_id,'; gid_val="'$(gen_group_id)',"; }
-    sqlite3 "$XUIDB" "DELETE FROM hosts WHERE inbound_id=${id};
+    printf '%s\n' "DELETE FROM hosts WHERE inbound_id=${id};
         INSERT INTO hosts (inbound_id, ${gid_col} sort_order, remark, address, port, security, fingerprint, alpn)
-        VALUES (${id}, ${gid_val} 0, '', '${addr}', 443, '${sec}', '${fp}', '${alpn}');" \
-        || msg_wrn "Не удалось записать host для inbound #${id} — задайте внешний адрес ${addr}:443 в панели вручную." \
-                   "Failed to write the host for inbound #${id} — set the external address ${addr}:443 in the panel manually."
+        VALUES (${id}, ${gid_val} 0, '', '$(sq "$addr")', 443, '${sec}', '$(sq "$fp")', '${alpn}');"
 }
 
 # ─── Fallback для подключений с собственным TLS (TCP + TLS, в том числе Vision) ───
@@ -678,16 +727,43 @@ settings_with_fallbacks() {
 set_fallback_rows() {
     has_table inbound_fallbacks || return 0
     [[ "$2" == tls || "${3:-}" == tls ]] || return 0
-    sqlite3 "$XUIDB" "DELETE FROM inbound_fallbacks WHERE master_id=$1 AND dest IN ('127.0.0.1:${FB_H1_PORT}','127.0.0.1:${FB_H2_PORT}');" 2>/dev/null
+    printf '%s\n' "DELETE FROM inbound_fallbacks WHERE master_id=$1 AND dest IN ('127.0.0.1:${FB_H1_PORT}','127.0.0.1:${FB_H2_PORT}');"
     [[ "$2" == tls ]] || return 0
-    sqlite3 "$XUIDB" "INSERT INTO inbound_fallbacks (master_id, child_id, name, alpn, path, dest, xver, sort_order)
+    printf '%s\n' "INSERT INTO inbound_fallbacks (master_id, child_id, name, alpn, path, dest, xver, sort_order)
         VALUES ($1, 0, '', 'h2', '', '127.0.0.1:${FB_H2_PORT}', 0, 0),
-               ($1, 0, '', '',   '', '127.0.0.1:${FB_H1_PORT}', 0, 1);" 2>/dev/null \
-        || msg_wrn "Не удалось записать fallback в таблицу панели — задайте его в панели вручную: 127.0.0.1:${FB_H1_PORT}" \
-                   "Failed to write the fallback to the panel table — set it in the panel manually: 127.0.0.1:${FB_H1_PORT}"
+               ($1, 0, '', '',   '', '127.0.0.1:${FB_H1_PORT}', 0, 1);"
 }
 
 # db_add_inbound REMARK PORT PROTO NET SEC SNI
+validate_route_paths() {
+    local rows="$1" kind port path old
+    local reserved=("$PANEL_PATH/" "$SUB_PATH/" "$JSON_PATH/") seen=()
+    [[ -z "${F2B_PATH:-}" ]] || reserved+=("$F2B_PATH/")
+    while IFS=$'\t' read -r kind port path; do
+        case "$kind" in ws|grpc|xhttp) reserved+=("${path#/}");; esac
+    done <<< "$rows"
+    for path in "${reserved[@]}"; do
+        [[ "$path" != / && "$path" =~ ^[a-zA-Z0-9/_-]+$ && "$path" != *//* ]] || return 1
+        for old in "${seen[@]}"; do
+            if [[ "$old" == "$path"* || "$path" == "$old"* ]]; then
+                msg_wrn "Пересечение путей /$old и /$path" "Overlapping paths /$old and /$path" >&2
+                return 1
+            fi
+        done
+        seen+=("$path")
+    done
+    return 0
+}
+
+validate_candidate() {
+    local routes
+    routes=$(inbound_routes "$1" "$STREAM_JSON") && validate_route_paths "$routes"
+}
+
+db_tx() {
+    sqlite3 -bail -cmd '.timeout 10000' "$XUIDB" "BEGIN IMMEDIATE; $1 COMMIT;"
+}
+
 db_add_inbound() {
     local remark="$1" port="$2" proto="$3" net="$4" sec="$5" sni="$6"
     local settings sniffing tag id
@@ -700,16 +776,18 @@ db_add_inbound() {
     tag="in-${port}-tcp"
 
     # listen = 127.0.0.1 — inbound недоступен извне даже при выключенном фаерволе
-    sqlite3 "$XUIDB" "INSERT INTO inbounds
+    validate_candidate 0 || die "Конфликт маршрутов." "Route conflict."
+    local hosts fallbacks
+    id="(SELECT id FROM inbounds WHERE tag='${tag}')"
+    hosts=$(set_host "$id" "$sec" "$sni" "$net") && fallbacks=$(set_fallback_rows "$id" "$sec" "") ||
+        die "Ошибка подготовки SQL." "Failed to prepare SQL."
+    db_tx "INSERT INTO inbounds
         (user_id, up, down, total, remark, enable, expiry_time, listen, port, protocol,
          settings, stream_settings, tag, sniffing)
         VALUES (1, 0, 0, 0, '$(sq "$remark")', 1, 0, '127.0.0.1', ${port}, '${proto}',
-         '$(sq "$settings")', '$(sq "$STREAM_JSON")', '${tag}', '${sniffing}');" \
+         '$(sq "$settings")', '$(sq "$STREAM_JSON")', '${tag}', '${sniffing}'); $hosts $fallbacks" \
         || die "Ошибка добавления подключения на порт ${port}" "Failed to add the connection on port ${port}"
 
-    id=$(sqlite3 "$XUIDB" "SELECT id FROM inbounds WHERE tag='${tag}';")
-    set_host "$id" "$sec" "$sni" "$net"
-    set_fallback_rows "$id" "$sec" ""
     msg_ok "Подключение: ${remark} → 127.0.0.1:${port} (${proto}, ${net}, ${sec})" \
            "Connection: ${remark} → 127.0.0.1:${port} (${proto}, ${net}, ${sec})"
 }
@@ -750,43 +828,193 @@ collect_inbounds_loop() {
 ###############################################################################
 # Сертификаты выпускаются в режиме standalone: на несколько секунд нужен свободный порт 80,
 # поэтому nginx останавливается (его запускает apply_nginx / вызывающий код).
-issue_cert() {
-    local d="$1" opened=n rc
-    [[ -f "/etc/letsencrypt/live/${d}/fullchain.pem" ]] && { msg_ok "Сертификат для $d уже есть." "A certificate for $d already exists."; return 0; }
-
-    # Порт 80 занят nginx (режим «открыт») — освобождаем его на время выпуска.
-    # В режиме «закрыт» nginx порт 80 не слушает, и останавливать его незачем: клиенты не отваливаются.
-    if port_is_listening 80; then
-        systemctl stop nginx 2>/dev/null || true
-        fuser -k 80/tcp 2>/dev/null || true
-    fi
-    # В режиме «закрыт» открываем порт 80 в фаерволе только на время проверки Let's Encrypt
-    if [[ $PORT80_MODE == closed ]] && command -v ufw >/dev/null 2>&1; then
-        ufw allow 80/tcp >/dev/null 2>&1 && opened=y
-    fi
-
-    certbot certonly --standalone --non-interactive --agree-tos \
-        --register-unsafely-without-email -d "$d"
-    rc=$?
-
-    [[ $opened == y ]] && ufw delete allow 80/tcp >/dev/null 2>&1
-    return $rc
+cert_usable() {
+    local d="$1" dir="/etc/letsencrypt/live/$1" a b
+    [[ -s "$dir/fullchain.pem" && -r "$dir/privkey.pem" ]] || return 1
+    openssl x509 -in "$dir/fullchain.pem" -noout -checkend 1814400 >/dev/null || return 1
+    openssl verify -purpose sslserver -verify_hostname "$d" -untrusted "$dir/chain.pem" "$dir/cert.pem" >/dev/null || return 1
+    openssl x509 -in "$dir/fullchain.pem" -outform DER | cmp -s - <(openssl x509 -in "$dir/cert.pem" -outform DER) || return 1
+    a=$(openssl x509 -in "$dir/fullchain.pem" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum) || return 1
+    b=$(openssl pkey -in "$dir/privkey.pem" -passin pass: -pubout -outform DER | sha256sum) || return 1
+    [[ "$a" == "$b" ]]
 }
 
-# Хуки продления (их подхватывает штатный certbot.timer) зависят от режима порта 80:
-#   open   — nginx занимает порт 80, поэтому на время продления он останавливается;
-#   closed — nginx порт 80 не слушает; на время продления порт открывается в фаерволе и закрывается обратно.
-setup_renewal_hooks() {
-    local pre=/etc/letsencrypt/renewal-hooks/pre/stop-nginx.sh post=/etc/letsencrypt/renewal-hooks/post/start-nginx.sh
-    mkdir -p /etc/letsencrypt/renewal-hooks/{pre,post}
-    if [[ $PORT80_MODE == closed ]]; then
-        printf '#!/bin/sh\n# xpro: порт 80 открыт только на время продления сертификатов\nufw allow 80/tcp >/dev/null 2>&1\n' > "$pre"
-        printf '#!/bin/sh\nufw delete allow 80/tcp >/dev/null 2>&1\n' > "$post"
-    else
-        printf '#!/bin/sh\nsystemctl stop nginx\n'  > "$pre"
-        printf '#!/bin/sh\nsystemctl start nginx\n' > "$post"
+issue_cert() {
+    local d="$1" hook=/usr/local/libexec/xpro-acme
+    [[ "$d" =~ $DOMAIN_RE ]] || return 1
+    setup_renewal_hooks || return 1
+    migrate_acme_lineage "$d" || return 1
+    cert_usable "$d" && return 0
+    local args=(--non-interactive --agree-tos --register-unsafely-without-email --cert-name "$d" -d "$d"
+        --webroot -w /var/lib/xpro-acme --pre-hook "$hook pre" --post-hook "$hook post")
+    if [[ -f "/etc/letsencrypt/renewal/$d.conf" ]]; then
+        local san
+        san=$(openssl x509 -in "/etc/letsencrypt/live/$d/cert.pem" -noout -ext subjectAltName 2>/dev/null |
+            sed '1d;s/^[[:space:]]*//') || return 1
+        [[ "$san" == "DNS:$d" ]] || { msg_wrn "Проверьте SAN сертификата $d." "Check certificate SANs for $d."; return 1; }
+        args+=(--force-renewal)
     fi
-    chmod +x "$pre" "$post"
+    certbot certonly "${args[@]}" && cert_usable "$d"
+}
+
+# Certbot использует webroot и временный HTTP-vhost в обоих режимах.
+setup_renewal_hooks() (
+    local hook=/usr/local/libexec/xpro-acme hooks=/etc/letsencrypt/renewal-hooks
+    local tmp
+    install -d -m 755 /usr/local/libexec "$hooks/deploy" /var/lib/xpro-acme || return 1
+    tmp=$(mktemp -d /usr/local/libexec/.xpro-acme.XXXXXXXX) || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    cat > "$tmp/helper" <<'ACME'
+#!/bin/bash
+set -uo pipefail
+export LC_ALL=C
+run=/run/xpro-acme
+conf=/run/xpro-acme/window.conf
+rule=(-p tcp --dport 80 -m comment --comment xpro-acme-http01 -j ACCEPT)
+close_window() {
+    if [[ -f "$run/firewall" ]]; then
+        if iptables -w 10 -C INPUT "${rule[@]}" 2>/dev/null; then
+            iptables -w 10 -D INPUT "${rule[@]}" || return 1
+        else
+            iptables -w 10 -S INPUT >/dev/null || return 1
+        fi
+        rm -f "$run/firewall" || return 1
+    fi
+    if [[ -f "$run/config" ]]; then
+        rm -f "$conf" || return 1
+        if [[ -f "$run/started" ]]; then
+            systemctl stop nginx || return 1
+        elif systemctl is-active --quiet nginx; then
+            nginx -t && systemctl reload nginx || return 1
+        fi
+        rm -f "$run/config" "$run/started" || return 1
+    fi
+}
+open_window() {
+    install -d -m 755 /var/lib/xpro-acme/.well-known/acme-challenge || return 1
+    [[ ! -e "$conf" ]] || return 1
+    local mode listeners
+    read -r mode < /etc/xpro/acme-port80 || return 1
+    [[ "$mode" == open || "$mode" == closed ]] || return 1
+    listeners=$(ss -Hltnp 'sport = :80') || return 1
+    if [[ -n "$listeners" ]]; then
+        systemctl is-active --quiet nginx && awk '!/"nginx"/{bad=1} END{exit bad}' <<< "$listeners" || return 1
+    fi
+    local ticket
+    ticket=$(cat /proc/sys/kernel/random/uuid) || return 1
+    printf '%s\n' "$ticket" > "$run/ticket" || return 1
+    systemd-run --quiet --collect --unit="xpro-acme-$ticket" --on-active=30m \
+        /usr/local/libexec/xpro-acme recover "$ticket" || return 1
+    touch "$run/config" || return 1
+    cat > "$conf" <<'NGX' || return 1
+server {
+    listen 80;
+    server_name ~^.+$;
+    location ^~ /.well-known/acme-challenge/ { root /var/lib/xpro-acme; try_files $uri =404; }
+NGX
+    if [[ "$mode" == open ]]; then echo '    location / { return 301 https://$host$request_uri; }'
+    else echo '    location / { return 444; }'; fi >> "$conf" || return 1
+    echo '}' >> "$conf" || return 1
+    nginx -t || return 1
+    if systemctl is-active --quiet nginx; then systemctl reload nginx || return 1
+    else touch "$run/started" && systemctl start nginx || return 1; fi
+    local probe="/var/lib/xpro-acme/.well-known/acme-challenge/$ticket" answer attempt
+    printf '%s' "$ticket" > "$probe" && chmod 644 "$probe" || return 1
+    answer=""
+    for attempt in 1 2 3 4 5; do
+        answer=$(curl --noproxy '*' -fsS --max-time 2 -H 'Host: xpro-acme.invalid' \
+            "http://127.0.0.1/.well-known/acme-challenge/$ticket" 2>/dev/null) || :
+        [[ "$answer" != "$ticket" ]] || break
+        sleep 1
+    done
+    rm -f -- "$probe"
+    [[ "$answer" == "$ticket" ]] || return 1
+    if [[ "$mode" == closed ]]; then
+        # Временное правило имеет собственную метку и никогда не удаляет постоянное правило UFW.
+        touch "$run/firewall" && iptables -w 10 -I INPUT 1 "${rule[@]}" || return 1
+    fi
+}
+install -d -m 700 "$run" || exit 1
+exec 8>"$run/lock"
+flock -w 30 8 || exit 1
+case "${1:-}" in
+    pre)
+        close_window || exit 1
+        trap 'close_window; exit 1' HUP INT TERM
+        open_window || { close_window; exit 1; }
+        ;;
+    post) close_window && rm -f "$run/ticket" ;;
+    recover)
+        [[ -s "$run/ticket" && "$(cat "$run/ticket")" == "${2:-}" ]] || exit 0
+        close_window && rm -f "$run/ticket" ;;
+
+    *) exit 2 ;;
+esac
+ACME
+    chmod 755 "$tmp/helper" && mv -fT "$tmp/helper" "$hook" || return 1
+    mkdir -p -- "$STATE_DIR" || return 1
+    local modefile deploy include
+    include=$(mktemp /etc/nginx/conf.d/.xpro-acme.XXXXXXXX) || return 1
+    printf '%s\n' 'include /run/xpro-acme/*.conf;' > "$include" &&
+        chmod 644 "$include" && mv -fT "$include" /etc/nginx/conf.d/xpro-acme.conf || return 1
+    modefile=$(mktemp "$STATE_DIR/.acme-mode.XXXXXXXX") || return 1
+    printf '%s\n' "$PORT80_MODE" > "$modefile" && mv -fT "$modefile" "$STATE_DIR/acme-port80" || return 1
+    deploy=$(mktemp "$hooks/deploy/.xpro.XXXXXXXX") || return 1
+    printf '%s\n' '#!/bin/sh' 'systemctl is-active --quiet nginx || exit 0' 'nginx -t && systemctl reload nginx' > "$deploy" &&
+        chmod 755 "$deploy" && mv -fT "$deploy" "$hooks/deploy/xpro-reload-nginx" || return 1
+    # В старой установке глобальные hooks останавливают nginx или удаляют правило UFW.
+    # Мигрируем только standalone-lineage доменов xpro, сохраняя исходный файл.
+    local domains="" d
+    if [[ -f "$XUIDB" && -n "${MAIN_DOMAIN:-}" ]]; then domains=$(site_domains) || return 1; fi
+    for d in "$MAIN_DOMAIN" "$REALITY_DOMAIN" $domains; do
+        [[ "$d" =~ $DOMAIN_RE ]] || return 1
+        migrate_acme_lineage "$d" || return 1
+    done
+    local legacy
+    for legacy in "$hooks/pre/stop-nginx.sh" "$hooks/post/start-nginx.sh"; do
+        [[ -f "$legacy" ]] || continue
+        if grep -Eq '^systemctl (stop|start) nginx$|^ufw (allow|delete allow) 80/tcp >/dev/null 2>&1$' "$legacy"; then
+            rm -f -- "$legacy" || return 1
+        fi
+    done
+    touch "$STATE_DIR/acme-wave2-ready"
+)
+
+migrate_acme_lineage() {
+    local file="/etc/letsencrypt/renewal/$1.conf"
+    [[ -f "$file" ]] || return 0
+    if ! grep -Eq '^[[:space:]]*authenticator[[:space:]]*=[[:space:]]*standalone[[:space:]]*$' "$file"; then
+        [[ -r "$file" ]]; return $?
+    fi
+    /usr/bin/python3 - "$file" <<'PY'
+import os, shutil, sys, tempfile, fcntl
+from configobj import ConfigObj
+path = sys.argv[1]
+# Certbot берёт POSIX-lock на каталог конфигурации.
+with open('/etc/letsencrypt/.certbot.lock', 'a') as lock:
+    fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    cfg = ConfigObj(path, encoding='utf-8', file_error=True)
+    params = cfg['renewalparams']
+    if params.get('authenticator') != 'standalone':
+        sys.exit(0)
+    if params.get('pre_hook') or params.get('post_hook'):
+        sys.exit('xpro: existing custom Certbot hooks in ' + path)
+    backup = path + '.xpro-standalone.bak'
+    if not os.path.exists(backup):
+        shutil.copy2(path, backup)
+    params.update(dict(authenticator='webroot', webroot_path=['/var/lib/xpro-acme'],
+                       pre_hook='/usr/local/libexec/xpro-acme pre',
+                       post_hook='/usr/local/libexec/xpro-acme post'))
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as out:
+        try:
+            cfg.write(out)
+            out.flush()
+            os.fsync(out.fileno())
+            os.replace(out.name, path)
+        finally:
+            if os.path.exists(out.name):
+                os.unlink(out.name)
+PY
 }
 
 # Вопрос о режиме порта 80 (при установке и из меню)
@@ -811,21 +1039,26 @@ action_port80() {
     local before="$PORT80_MODE"
     section "Порт 80" "Port 80"
     if [[ $PORT80_MODE == closed ]]; then
-        say "  Сейчас: \e[1;33mзакрыт\e[0m, открывается только на время продления сертификатов" \
-            "  Now: \e[1;33mclosed\e[0m, opened only while certificates are renewed"
+        say "  Сейчас: ${ESC}[1;33mзакрыт${ESC}[0m, открывается только на время продления сертификатов" \
+            "  Now: ${ESC}[1;33mclosed${ESC}[0m, opened only while certificates are renewed"
     else
-        say "  Сейчас: \e[1;32mоткрыт\e[0m, переадресует на HTTPS" "  Now: \e[1;32mopen\e[0m, redirects to HTTPS"
+        say "  Сейчас: ${ESC}[1;32mоткрыт${ESC}[0m, переадресует на HTTPS" "  Now: ${ESC}[1;32mopen${ESC}[0m, redirects to HTTPS"
     fi
     ask_port80_mode
     [[ "$PORT80_MODE" == "$before" ]] && { msg_inf "Режим не изменился." "The mode was not changed."; return; }
 
-    save_state
-    if command -v ufw >/dev/null 2>&1; then
-        if [[ $PORT80_MODE == closed ]]; then ufw delete allow 80/tcp >/dev/null 2>&1
-        else ufw allow 80/tcp >/dev/null 2>&1; fi
+    local failed=n
+    if [[ $PORT80_MODE == closed ]]; then ufw delete allow 80/tcp || return 1
+    else ufw allow 80/tcp || return 1; fi
+    ( setup_renewal_hooks && apply_nginx && save_state ) || failed=y
+    if [[ $failed == y ]]; then
+        PORT80_MODE="$before"
+        if [[ $before == open ]]; then ufw allow 80/tcp || return 1
+        else ufw delete allow 80/tcp || return 1; fi
+        setup_renewal_hooks && apply_nginx && save_state || return 1
+        msg_wrn "Прежний режим 80 восстановлен." "Previous port 80 mode restored."
+        return 1
     fi
-    setup_renewal_hooks
-    apply_nginx
     if [[ $PORT80_MODE == closed ]]; then
         msg_ok "Порт 80 закрыт. Сертификаты продлеваются сами: порт открывается на время проверки и закрывается обратно." \
                "Port 80 is closed. Certificates still renew automatically: the port is opened for the check and closed again."
@@ -906,16 +1139,16 @@ EOF
 }
 
 setup_nginx_base() {
-    ensure_nginx_includes
-    mkdir -p /etc/nginx/stream-enabled /etc/nginx/conf.d
+    ensure_nginx_includes || return 1
+    mkdir -p /etc/nginx/stream-enabled /etc/nginx/conf.d || return 1
     grep -q 'stream-enabled' /etc/nginx/nginx.conf \
-        || printf '\nstream {\n    include /etc/nginx/stream-enabled/*.conf;\n}\n' >> /etc/nginx/nginx.conf
+        || printf '\nstream {\n    include /etc/nginx/stream-enabled/*.conf;\n}\n' >> /etc/nginx/nginx.conf || return 1
     if ! ls /etc/nginx/modules-enabled/*stream* &>/dev/null \
        && ! grep -q 'ngx_stream_module' /etc/nginx/nginx.conf \
        && [[ -f /usr/lib/nginx/modules/ngx_stream_module.so ]]; then
-        sed -i '1i load_module /usr/lib/nginx/modules/ngx_stream_module.so;' /etc/nginx/nginx.conf
+        sed -i '1i load_module /usr/lib/nginx/modules/ngx_stream_module.so;' /etc/nginx/nginx.conf || return 1
     fi
-    fix_http_hash_size
+    fix_http_hash_size || return 1
     rm -f /etc/nginx/sites-enabled/default
 }
 
@@ -958,15 +1191,20 @@ EOF
 
 # write_vhost DOMAIN DEFAULT_SUFFIX EXTRA_LOCATIONS — дописывает server{} в $NGX_CONF
 write_vhost() {
+    local dir listeners
+    dir=$(site_dir "$1") || return 1
+    if [[ $4 == public ]]; then
+        listeners="listen 127.0.0.1:${WWW_PORT} ssl${H2_LISTEN} proxy_protocol$2;"
+    else
+        [[ -z $3 ]] || return 1
+        listeners="listen 127.0.0.1:${TARGET_PORT} ssl${H2_LISTEN}$2;
+    listen 127.0.0.1:${FB_H1_PORT}$2;
+    listen 127.0.0.1:${FB_H2_PORT}${H2_LISTEN}$2;"
+    fi
     cat >> "$NGX_CONF" <<EOF
 
 server {
-    listen 127.0.0.1:${WWW_PORT} ssl${H2_LISTEN} proxy_protocol$2;
-    listen 127.0.0.1:${TARGET_PORT} ssl${H2_LISTEN}$2;
-    # Fallback для подключений TCP+TLS этого домена: Xray уже снял TLS и отдаёт сюда всё,
-    # что не является его клиентом. Только loopback; отдельные порты для HTTP/1.1 и HTTP/2.
-    listen 127.0.0.1:${FB_H1_PORT}$2;
-    listen 127.0.0.1:${FB_H2_PORT}${H2_LISTEN}$2;
+    $listeners
     ${H2_ON}
     server_name $1;
     server_tokens off;
@@ -981,7 +1219,7 @@ server {
     # Слушаем 7443/9443, а снаружи 443 — редиректы без порта
     absolute_redirect off;
 
-    root  $(site_dir "$1");
+    root  $dir;
     index index.html;
 $3
     location / { try_files \$uri \$uri/ =404; }
@@ -989,12 +1227,45 @@ $3
 EOF
 }
 
-# Полная пересборка конфигурации nginx из state.env + x-ui.db
+# Применение конфигурации с возвратом прежнего дерева при ошибке.
 apply_nginx() {
+    ( nginx_transaction ) || die "Конфигурация Nginx не применена." "Nginx configuration was not applied."
+}
+
+nginx_transaction() {
+    local routes backup active=n
+    routes=$(inbound_routes) || return 1
+    validate_route_paths "$routes" || return 1
+    local path
+    for path in /etc/nginx/nginx.conf /etc/nginx/stream-enabled/stream.conf /etc/nginx/sites-available/xpro.conf; do
+        [[ "$(realpath -m -- "$path")" == /etc/nginx/* && ! -L "$path" ]] || return 1
+    done
+    backup=$(mktemp -d /etc/.xpro-nginx.XXXXXXXX) || return 1
+    cp -a /etc/nginx "$backup/nginx" || return 1
+    systemctl is-active --quiet nginx && active=y
+    # Вложенный процесс изолирует die и обработку ошибок генератора.
+    ( set -e; render_nginx )
+    local rc=$?
+    if (( rc != 0 )); then
+        mv /etc/nginx "$backup/rejected" && mv "$backup/nginx" /etc/nginx ||
+            die "Ошибка восстановления: $backup" "Recovery failed: $backup"
+        if [[ $active == y ]]; then
+            nginx -t && systemctl reload-or-restart nginx ||
+                die "Проверьте Nginx: $backup" "Check Nginx: $backup"
+        else
+            systemctl stop nginx || return 1
+        fi
+        msg_wrn "Отклонённый конфиг: $backup/rejected" "Rejected configuration: $backup/rejected"
+        return 1
+    fi
+    rm -rf -- "$backup"
+}
+
+render_nginx() {
     msg_inf "Сборка конфигурации Nginx..." "Building Nginx configuration..."
     # Каждый раз проверяем основу (nginx.conf, модуль stream, хеши): это быстро и чинит
     # серверы, где nginx.conf успели заменить или он был нестандартным с самого начала
-    setup_nginx_base
+    setup_nginx_base || return 1
 
     # Подключения WebSocket, созданные прежними версиями скрипта, предлагали клиенту h2 —
     # с ним WebSocket через nginx не работает. Исправляем их адрес в подписке на HTTP/1.1.
@@ -1015,37 +1286,37 @@ apply_nginx() {
     # ── Разбор подключений из базы ──
     local kind port val map_lines="" upstreams="" h2_locations="" seen_sni=" " sni_domains=()
     while IFS=$'\t' read -r kind port val; do
-        [[ "$port" =~ ^[0-9]+$ ]] || continue
+        [[ -n "$kind" ]] || continue
+        [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 )) || return 1
         case "$kind" in
             reality)
                 if [[ ! "$val" =~ $DOMAIN_RE ]]; then
-                    msg_wrn "Порт ${port}: некорректный SNI '${val}' — пропущено." "Port ${port}: invalid SNI '${val}' — skipped."; continue; fi
+                    msg_wrn "Недопустимый маршрут: $kind $port $val" "Invalid route: $kind $port $val"; return 1; fi
                 if [[ "$val" == "$MAIN_DOMAIN" || "$seen_sni" == *" $val "* ]]; then
-                    msg_wrn "Порт ${port}: SNI ${val} уже занят — подключение не будет доступно снаружи." "Port ${port}: SNI ${val} is already in use — the connection will not be reachable from outside."; continue; fi
-                if [[ ! -f "/etc/letsencrypt/live/${val}/fullchain.pem" ]]; then
-                    msg_wrn "Порт ${port}: нет сертификата для ${val} — пропущено." "Port ${port}: no certificate for ${val} — skipped."; continue; fi
+                    msg_wrn "Недопустимый маршрут: $kind $port $val" "Invalid route: $kind $port $val"; return 1; fi
+
                 seen_sni+="$val "
                 map_lines+="    ${val}    inb_${port};"$'\n'
-                upstreams+="upstream inb_${port} { server 127.0.0.1:${port}; }"$'\n'
-                [[ "$val" != "$REALITY_DOMAIN" ]] && sni_domains+=("$val")
+                if [[ "$upstreams" != *"upstream inb_${port} {"* ]]; then upstreams+="upstream inb_${port} { server 127.0.0.1:${port}; }"$'\n'; fi
+                if [[ "$val" != "$REALITY_DOMAIN" && -f "/etc/letsencrypt/live/$val/fullchain.pem" ]]; then sni_domains+=("$val"); fi
                 ;;
             grpc|xhttp)
                 val="${val#/}"
                 if [[ ! "$val" =~ ^[A-Za-z0-9/_-]+$ ]]; then
-                    msg_wrn "Порт ${port}: путь '${val}' не подходит для nginx — пропущено." "Port ${port}: path '${val}' is not suitable for nginx — skipped."; continue; fi
+                    msg_wrn "Недопустимый маршрут: $kind $port $val" "Invalid route: $kind $port $val"; return 1; fi
                 h2_locations+=$(h2_location "$val" "$port")$'\n'
                 ;;
             ws)
                 val="${val#/}"
                 if [[ ! "$val" =~ ^[A-Za-z0-9/_-]+$ ]]; then
-                    msg_wrn "Порт ${port}: путь '${val}' не подходит для nginx — пропущено." "Port ${port}: path '${val}' is not suitable for nginx — skipped."; continue; fi
+                    msg_wrn "Недопустимый маршрут: $kind $port $val" "Invalid route: $kind $port $val"; return 1; fi
                 h2_locations+=$(ws_location "$val" "$port")$'\n'
                 ;;
         esac
-    done < <(inbound_routes)
+    done <<< "$routes"
 
     # ── stream: SNI-роутинг на 443 (только IPv4) ──
-    cat > /etc/nginx/stream-enabled/stream.conf <<EOF
+    cat > /etc/nginx/stream-enabled/stream.conf <<EOF || return 1
 # Сгенерировано xpro.sh. Маршрутизация по SNI без расшифровки TLS.
 map_hash_bucket_size 128;
 
@@ -1067,11 +1338,11 @@ EOF
 
     # ── http: vhost на каждый домен ──
     NGX_CONF=/etc/nginx/sites-available/xpro.conf
-    echo "# Сгенерировано xpro.sh" > "$NGX_CONF"
+    echo "# Сгенерировано xpro.sh" > "$NGX_CONF" || return 1
 
     # Порт 80: в режиме «открыт» — переадресация на HTTPS; в режиме «закрыт» nginx его не слушает вовсе
     if [[ $PORT80_MODE != closed ]]; then
-        cat >> "$NGX_CONF" <<EOF
+        cat >> "$NGX_CONF" <<EOF || return 1
 server {
     listen 80 default_server;
     server_name _;
@@ -1088,6 +1359,9 @@ EOF
     # Ни server{}, ни stream{}, ни подписки, ни gRPC/XHTTP-подключения её не получают —
     # VPN и подписки остаются доступны из любой страны.
     local geo_guard=""
+    if [[ $GEOIP_ENABLED == y && ! -s "$GEOIP_CONF" ]]; then
+        msg_wrn "Отсутствует конфигурация GeoIP." "Missing GeoIP configuration."; return 1
+    fi
     if [[ $GEOIP_ENABLED == y && -f "$GEOIP_CONF" ]]; then
         geo_guard='if ($xpro_admin_allowed = 0) { return 444; }   # GeoIP: только разрешённая страна и whitelist'
     fi
@@ -1097,6 +1371,7 @@ EOF
         main_locations+="
     # Панель 3x-ui (reverse proxy)
     location /${PANEL_PATH}/ {
+        access_log off;
         ${geo_guard}
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
@@ -1116,6 +1391,7 @@ EOF
         main_locations+="
     # Подписка 3x-ui
     location /${p}/ {
+        access_log off;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -1130,6 +1406,7 @@ EOF
         main_locations+="
     # Дашборд Fail2ban (reverse proxy)
     location = /${F2B_PATH} {
+        access_log off;
         ${geo_guard}
         return 301 /${F2B_PATH}/;
     }
@@ -1149,19 +1426,24 @@ EOF
 
     # У каждого домена своя заглушка: новым доменам страница подбирается сама, ушедшие — убираются
     local d
-    for d in "$MAIN_DOMAIN" "$REALITY_DOMAIN" "${sni_domains[@]}"; do ensure_site "$d"; done
-    prune_sites
+    for d in "$REALITY_DOMAIN" "$MAIN_DOMAIN" "${sni_domains[@]}"; do
+        ensure_site "$d" || return 1
+        local suffix="" extra=""
+        [[ "$d" == "$REALITY_DOMAIN" ]] && suffix=" default_server"
+        [[ "$d" == "$MAIN_DOMAIN" ]] && extra="$main_locations"
+        write_vhost "$d" "$suffix" "$extra" public || return 1
+        write_vhost "$d" "$suffix" "" internal || return 1
+    done
 
-    # Резервный домен — default_server: на чужой SNI отдаём его сертификат, как обычный сайт
-    write_vhost "$REALITY_DOMAIN" " default_server" ""
-    write_vhost "$MAIN_DOMAIN"    ""                "$main_locations"
-    for d in "${sni_domains[@]}"; do write_vhost "$d" "" ""; done
+    ln -sf "$NGX_CONF" /etc/nginx/sites-enabled/xpro.conf || return 1
 
-    ln -sf "$NGX_CONF" /etc/nginx/sites-enabled/xpro.conf
-
-    nginx -t || die "Проверка конфигурации nginx не пройдена (см. вывод выше)." "nginx configuration check failed (see the output above)."
+    nginx -t || return 1
     systemctl enable nginx >/dev/null 2>&1
-    systemctl restart nginx || die "nginx не запустился: journalctl -u nginx -n 50" "nginx did not start: journalctl -u nginx -n 50"
+    if systemctl is-active --quiet nginx; then
+        systemctl reload nginx || return 1
+    else
+        systemctl start nginx || return 1
+    fi
 
     # «Перезапущен» ещё не значит «работает как надо»: проверяем, что наши файлы загружены
     # и nginx действительно слушает нужные порты. Иначе сразу говорим, что именно не так.
@@ -1170,7 +1452,7 @@ EOF
     grep -q '^# configuration file /etc/nginx/sites-enabled/xpro.conf:' <<<"$dump" \
         || miss+="$(L "конфиг сайтов не загружен" "the site config is not loaded"); "
     sleep 1
-    for p in 443 "$WWW_PORT" "$TARGET_PORT"; do port_is_listening "$p" || miss+="$(L "порт" "port") ${p}; "; done
+    for p in 443 "$WWW_PORT" "$TARGET_PORT" "$FB_H1_PORT" "$FB_H2_PORT"; do port_is_listening "$p" || miss+=" $p"; done
     if [[ -n "$F2B_PATH" && -f "$DASH_NGINX_CONF" ]]; then port_is_listening "$DASH_PORT" || miss+="$(L "порт дашборда" "dashboard port") ${DASH_PORT}; "; fi
     if [[ -n "$miss" ]]; then
         msg_wrn "Nginx запущен, но не всё заработало: ${miss}" "Nginx is running, but not everything works: ${miss}"
@@ -1178,8 +1460,9 @@ EOF
         ss -Hltnp 2>/dev/null | grep '"nginx"' | awk '{print "    " $4}' | sort -u
         say "  Последние ошибки:" "  Recent errors:"
         tail -n 5 /var/log/nginx/error.log 2>/dev/null | sed 's/^/    /'
+        return 1
     else
-        msg_ok "Nginx перезапущен." "Nginx restarted."
+        msg_ok "Конфигурация Nginx применена." "Nginx configuration applied."
     fi
 }
 
@@ -1479,7 +1762,12 @@ EOF
 
 # site_dir ДОМЕН → папка сайта этого домена
 site_dir() {
-    if [[ "$1" == "${MAIN_DOMAIN:-}" ]]; then echo "/var/www/html"; else echo "${SITES_ROOT}/$1"; fi
+    local domain="$1" dir
+    [[ "$domain" =~ $DOMAIN_RE && ${#domain} -le 253 ]] || return 1
+    if [[ "$domain" == "${MAIN_DOMAIN:-}" ]]; then dir=/var/www/html
+    else dir="$SITES_ROOT/$domain"; fi
+    [[ ! -L "$dir" && "$(realpath -m -- "$dir")" == "$dir" && ! -L "$dir/index.html" ]] || return 1
+    printf '%s\n' "$dir"
 }
 
 site_get() { awk -F'\t' -v d="$1" '$1 == d { print $2; exit }' "$SITES_MAP" 2>/dev/null; }
@@ -1495,10 +1783,14 @@ site_set() {      # ДОМЕН НОМЕР|custom
 
 # Все домены сервера, у которых есть сайт: основной, резервный и домены подключений Reality / TCP+TLS
 site_domains() {
-    {
-        echo "${MAIN_DOMAIN:-}"; echo "${REALITY_DOMAIN:-}"
-        [[ -f "$XUIDB" ]] && inbound_routes | awk -F'\t' '$1 == "reality" && $3 != "" { print $3 }'
-    } | awk 'NF && !seen[$0]++'
+    local routes kind port domain names
+    routes=$(inbound_routes) || return 1
+    names=$(printf '%s\n' "$MAIN_DOMAIN" "$REALITY_DOMAIN"
+        while IFS=$'\t' read -r kind port domain; do
+            [[ "$kind" != reality ]] || printf '%s\n' "$domain"
+        done <<< "$routes")
+    while IFS= read -r domain; do site_dir "$domain" >/dev/null || return 1; done <<< "$names"
+    awk '!seen[$0]++' <<< "$names"
 }
 
 # install_fake_site [ДОМЕН] — случайная встроенная страница для домена (по умолчанию — основного).
@@ -1509,7 +1801,7 @@ install_fake_site() {
                   "Nordic Cloud" "Stonebridge" "Pixelcraft" "Greyline Media" "Summit Systems"
                   "Harbor and Co" "Silverpine" "Atlas Creative" "Echo Valley" "Brightwave"
                   "Maple Systems" "Quiet Harbor" "Ironwood" "Paper Lantern" "Tidewater")
-    dir=$(site_dir "$dom")
+    dir=$(site_dir "$dom") || return 1
     cur=$(site_get "$dom")
     taken=" $(awk -F'\t' -v d="$dom" '$1 != d { print $2 }' "$SITES_MAP" 2>/dev/null | tr '\n' ' ')"
 
@@ -1523,21 +1815,21 @@ install_fake_site() {
     n="${pool[RANDOM % ${#pool[@]}]}"
     brand="${brands[RANDOM % ${#brands[@]}]}"
 
-    mkdir -p "$dir"
-    rm -rf "${dir:?}"/*
-    site_template "$n" | sed "s/__BRAND__/${brand}/g" > "${dir}/index.html"
-    if [[ ! -s "${dir}/index.html" ]]; then
-        msg_wrn "Не удалось записать страницу-заглушку для ${dom}." "Failed to write the decoy page for ${dom}."; return 1
+    mkdir -p -- "$dir" && chown root:root "$dir" && chmod 755 "$dir" || return 1
+    local page
+    page=$(mktemp "$dir/.index.XXXXXXXX") || return 1
+    if ! site_template "$n" | sed "s/__BRAND__/${brand}/g" > "$page" ||
+       [[ ! -s "$page" ]] || ! chmod 644 "$page" || ! mv -fT -- "$page" "$dir/index.html"; then
+        rm -f -- "$page"; return 1
     fi
-    site_set "$dom" "$n"
-    chown -R www-data:www-data "$dir" 2>/dev/null || true
+    site_set "$dom" "$n" || return 1
     msg_ok "Заглушка для ${dom}: «$(site_name "$n")»" "Decoy site for ${dom}: «$(site_name "$n")»"
 }
 
 # ensure_site ДОМЕН — у домена должна быть страница; уже существующую не трогаем
 ensure_site() {
     local dir old
-    dir=$(site_dir "$1")
+    dir=$(site_dir "$1") || return 1
     if [[ -s "${dir}/index.html" ]]; then
         # Страница есть, но в списке не записана (установка прежней версии) — записываем как есть
         if [[ -z "$(site_get "$1")" ]]; then
@@ -1554,20 +1846,14 @@ ensure_site() {
 }
 
 # Убираем папки и записи доменов, которых на сервере больше нет
-prune_sites() {
-    local keep d tmp
-    keep=" $(site_domains | tr '\n' ' ')"
-    if [[ -d "$SITES_ROOT" ]]; then
-        for d in "$SITES_ROOT"/*/; do
-            [[ -d "$d" ]] || continue
-            d=$(basename "$d")
-            [[ "$keep" == *" $d "* ]] || rm -rf "${SITES_ROOT:?}/${d}"
-        done
-    fi
+remove_domain_site() {
+    local d="$1" dir tmp
+    [[ "$d" != "$MAIN_DOMAIN" && "$d" != "$REALITY_DOMAIN" ]] || return 1
+    dir=$(site_dir "$d") && [[ "$dir" == "$SITES_ROOT/$d" ]] || return 1
+    rm -rf -- "$dir" || return 1
     [[ -f "$SITES_MAP" ]] || return 0
-    tmp=$(mktemp)
-    awk -F'\t' -v k="$keep" 'index(k, " " $1 " ")' "$SITES_MAP" > "$tmp"
-    mv -f "$tmp" "$SITES_MAP"
+    tmp=$(mktemp "$STATE_DIR/.sites.XXXXXXXX") || return 1
+    awk -F'\t' -v d="$d" '$1 != d' "$SITES_MAP" > "$tmp" && mv -fT "$tmp" "$SITES_MAP"
 }
 
 # site_pick_domain VAR [all] — выбор домена из списка; с «all» добавляется пункт «все сразу»
@@ -1575,19 +1861,22 @@ site_pick_domain() {
     local __v="$1" __all="${2:-}" __list=() __d __c __i=0 __cur
     # Конфигурация Nginx прежней версии отдавала один сайт на все домены — пересобираем её один раз
     grep -q "$SITES_ROOT" /etc/nginx/sites-available/xpro.conf 2>/dev/null || apply_nginx
+    local names
+    names=$(site_domains) || return 1
     while read -r __d; do
         __list+=("$__d"); __i=$((__i + 1))
         ensure_site "$__d"
         __cur=$(site_get "$__d")
         if [[ "$__cur" == custom ]]; then __cur=$(L "свой HTML" "custom HTML"); else __cur="«$(site_name "$__cur")»"; fi
         printf '  [%d] %-34s %s\n' "$__i" "$__d" "$__cur"
-    done < <(site_domains)
+    done <<< "$names"
     [[ -n "$__all" ]] && say "  [a] Все домены сразу" "  [a] All domains at once"
     while true; do
         askl __c "  Домен (Enter — отмена)" "  Domain (Enter — cancel)"
         [[ -z "$__c" ]] && return 1
         if [[ -n "$__all" && "$__c" == [aAаА] ]]; then printf -v "$__v" '%s' "all"; return 0; fi
-        if [[ "$__c" =~ ^[0-9]+$ ]] && (( __c >= 1 && __c <= ${#__list[@]} )); then
+        __c=$(decimal_input "$__c")
+        if [[ "$__c" =~ ^[0-9]{1,9}$ ]] && (( __c >= 1 && __c <= ${#__list[@]} )); then
             printf -v "$__v" '%s' "${__list[$((__c - 1))]}"; return 0
         fi
         msg_wrn "Введите номер из списка." "Enter a number from the list."
@@ -1601,10 +1890,12 @@ action_site_random() {
     section "Сменить сайт-заглушку" "Change the decoy site"
     site_pick_domain dom all || return
     if [[ "$dom" == all ]]; then
+        local names
+        names=$(site_domains) || return 1
         while read -r d; do
             [[ "$(site_get "$d")" == custom ]] && continue      # свои страницы массовая смена не трогает
             install_fake_site "$d"
-        done < <(site_domains)
+        done <<< "$names"
         return
     fi
     if [[ "$(site_get "$dom")" == custom ]]; then
@@ -1620,7 +1911,8 @@ action_site_custom() {
     local c tmp src dom dst
     section "Свой HTML для заглушки" "Custom HTML for the decoy site"
     site_pick_domain dom || return
-    dst="$(site_dir "$dom")/index.html"
+    dst=$(site_dir "$dom") || return 1
+    dst="$dst/index.html"
     say "  [1] Изменить текущую страницу в nano" "  [1] Edit the current page in nano"
     say "  [2] Удалить старый HTML и вставить новый в nano (пустой файл)" "  [2] Delete the old HTML and paste a new one in nano (empty file)"
     say "  [3] Взять готовый файл с сервера" "  [3] Use a file that is already on the server"
@@ -1668,11 +1960,16 @@ action_site_custom() {
         fi
     fi
 
-    mkdir -p "$STATE_DIR" "$(dirname "$dst")"
+    mkdir -p "$STATE_DIR" "$(dirname "$dst")" && chown root:root "$(dirname "$dst")" &&
+        chmod 755 "$(dirname "$dst")" || { rm -f "$tmp"; return 1; }
+    site_dir "$dom" >/dev/null || { rm -f "$tmp"; return 1; }
     [[ -f "$dst" ]] && cp -f "$dst" "${STATE_DIR}/site-prev.html"     # прежняя страница — на случай ошибки
-    install -m 644 "$tmp" "$dst"
-    rm -f "$tmp"
-    chown www-data:www-data "$dst" 2>/dev/null || true
+    local page
+    page=$(mktemp "$(dirname "$dst")/.index.XXXXXXXX") || { rm -f "$tmp"; return 1; }
+    if ! install -m 644 "$tmp" "$page" || ! mv -fT -- "$page" "$dst"; then
+        rm -f -- "$tmp" "$page"; return 1
+    fi
+    rm -f -- "$tmp"
     site_set "$dom" custom
     msg_ok "Своя страница установлена: https://${dom}/" "Your page is installed: https://${dom}/"
     say "  Прежняя страница сохранена в ${STATE_DIR}/site-prev.html. Картинки и стили кладите рядом, в $(dirname "$dst")/." \
@@ -1696,20 +1993,69 @@ admin_ip() {
     return 0
 }
 
-whitelist_list() {
-    [[ -f "$WHITELIST_FILE" ]] && grep -E "$IP_RE" "$WHITELIST_FILE" | sort -u
-    return 0
+canonical_ip() {
+    python3 - "$1" <<'PY'
+import ipaddress, sys
+try:
+    text = sys.argv[1]
+    addr = ipaddress.IPv4Network(text, strict=False) if '/' in text else ipaddress.IPv4Address(text)
+    print(addr)
+except ValueError:
+    sys.exit(1)
+PY
 }
 
-whitelist_add() {
-    if [[ ! "$1" =~ $IP_RE ]]; then
-        msg_wrn "Некорректный IPv4-адрес или подсеть: $1" "Invalid IPv4 address or subnet: $1"; return 1
+whitelist_list() {
+    local ip
+    [[ -f "$WHITELIST_FILE" ]] || return 0
+    while IFS= read -r ip || [[ -n "$ip" ]]; do
+        [[ -z "$ip" ]] || canonical_ip "$ip" || return 1
+    done < "$WHITELIST_FILE"
+}
+
+whitelist_add() { change_whitelist add "$1"; }
+
+change_whitelist() (
+    local op="$1" ip jail="/etc/fail2ban/jail.d/99-xpro-ignore.local"
+    ip=$(canonical_ip "$2") || { msg_wrn "Недопустимый IPv4/CIDR." "Invalid IPv4/CIDR."; return 1; }
+    mkdir -p "$STATE_DIR" || return 1
+    local work
+    work=$(mktemp -d "$STATE_DIR/.whitelist.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    umask 077
+    whitelist_list > "$work/old" || return 1
+    if [[ $op == add ]]; then
+        { cat "$work/old"; printf '%s\n' "$ip"; } | sort -u > "$work/new" || return 1
+    else
+        grep -Fxq -- "$ip" "$work/old" || return 1
+        awk -v ip="$ip" '$0 != ip' "$work/old" > "$work/new" || return 1
     fi
-    mkdir -p "$STATE_DIR"
-    echo "$1" >> "$WHITELIST_FILE"
-    sort -u -o "$WHITELIST_FILE" "$WHITELIST_FILE"
-    chmod 600 "$WHITELIST_FILE"
-    msg_ok "В whitelist добавлен: $1" "Added to the whitelist: $1"
+    if [[ -f "$jail" ]]; then cp -p "$jail" "$work/jail" || return 1; fi
+    install -m 600 "$work/new" "$work/publish" && mv -fT "$work/publish" "$WHITELIST_FILE" || return 1
+    if sync_ignoreip "$jail" "$work/old" && geoip_reload; then
+        msg_ok "Whitelist обновлён." "Whitelist updated."; return 0
+    fi
+    mv -fT "$work/old" "$WHITELIST_FILE" || return 1
+    if [[ -f "$work/jail" ]]; then cp -p "$work/jail" "$jail" || return 1
+    else rm -f -- "$jail" || return 1; fi
+    if systemctl is-active --quiet fail2ban; then fail2ban-client reload || return 1; fi
+    return 1
+)
+
+sync_ignoreip() {
+    local jail="$1" ips tmp
+    [[ -f "$F2B_JAIL_LOCAL" ]] || return 0
+    local previous="$2" base_src="$F2B_JAIL_LOCAL" baseline
+    [[ -f "$jail" ]] && base_src="$jail"
+    baseline=$(awk '/^ignoreip[[:space:]]*=/ {sub(/^[^=]*=/,""); for(i=1;i<=NF;i++) print $i}' "$base_src") || return 1
+    ips=$( { printf '%s\n' '127.0.0.0/8' '::1'; server_ips; admin_ip; whitelist_list
+        awk 'FILENAME==ARGV[1] {old[$0]=1;next} !($0 in old)' "$previous" - <<< "$baseline"
+    } |
+        awk 'NF && !seen[$0]++' | paste -sd' ') || return 1
+    tmp=$(mktemp "${jail}.XXXXXXXX") || return 1
+    printf '[DEFAULT]\nignoreip = %s\n' "$ips" > "$tmp" && chmod 644 "$tmp" &&
+        mv -fT "$tmp" "$jail" && fail2ban-client -t || return 1
+    if systemctl is-active --quiet fail2ban; then fail2ban-client reload; fi
 }
 
 # Интерактивный ввод whitelist: текущий IP администратора + адреса зарубежных серверов
@@ -1729,28 +2075,52 @@ whitelist_ask() {
 }
 
 # Бесплатная база DB-IP Country Lite (CC BY 4.0), выпускается раз в месяц
-geoip_download_db() {
-    local ym tmp
-    tmp=$(mktemp -d)
+geoip_download_db() (
+    local ym tmp dir
+    dir=$(dirname "$GEOIP_DB")
+    mkdir -p "$dir" || return 1
+    if ! /usr/bin/python3 -c 'import maxminddb' 2>/dev/null; then
+        apt-get install -y python3-maxminddb || return 1
+    fi
+    tmp=$(mktemp -d "$dir/.mmdb.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
     for ym in "$(date +%Y-%m)" "$(date -d "$(date +%Y-%m-15) -1 month" +%Y-%m)"; do
-        if wget -q --show-progress -T 60 -O "$tmp/db.mmdb.gz" "https://download.db-ip.com/free/dbip-country-lite-${ym}.mmdb.gz" \
-           && gunzip -f "$tmp/db.mmdb.gz" \
-           && [[ $(stat -c %s "$tmp/db.mmdb" 2>/dev/null || echo 0) -gt 500000 ]]; then
-            mkdir -p "$(dirname "$GEOIP_DB")"
-            install -m 644 "$tmp/db.mmdb" "$GEOIP_DB"
-            rm -rf "$tmp"
-            msg_ok "База GeoIP обновлена (DB-IP Country Lite ${ym})." "GeoIP database updated (DB-IP Country Lite ${ym})."
-            return 0
-        fi
+        wget -q -T 60 -O "$tmp/db.gz" "https://download.db-ip.com/free/dbip-country-lite-${ym}.mmdb.gz" &&
+            gzip -dc "$tmp/db.gz" > "$tmp/db" || continue
+        /usr/bin/python3 - "$tmp/db" <<'PY' || continue
+import ipaddress, sys
+import maxminddb
+with maxminddb.open_database(sys.argv[1]) as db:
+    if 'country' not in db.metadata().database_type.lower():
+        sys.exit('Expected country database')
+    # Decode each network through the public API, including empty ranges.
+    address = ipaddress.IPv6Address if db.metadata().ip_version == 6 else ipaddress.IPv4Address
+    bits = 128 if address is ipaddress.IPv6Address else 32
+    pos = hits = 0
+    while pos < 1 << bits:
+        data, prefix = db.get_with_prefix_len(address(pos))
+        if not 0 <= prefix <= bits:
+            sys.exit('Invalid network prefix')
+        if data is not None:
+            code = data['country']['iso_code']
+            if not isinstance(code, str) or len(code) != 2:
+                sys.exit('Invalid country record')
+            hits += 1
+        pos += 1 << (bits - prefix)
+    if not hits:
+        sys.exit('Empty country database')
+PY
+        chmod 644 "$tmp/db" && mv -fT -- "$tmp/db" "$GEOIP_DB" || return 1
+        return 0
     done
-    rm -rf "$tmp"
     return 1
-}
+)
 
 # Переменные nginx (контекст http). Сами по себе ничего не блокируют:
 # блокировка включается только строкой "if" внутри location панели и дашборда.
 geoip_write_conf() {
-    local ip
+    local ip trusted
+    trusted=$(whitelist_list) || return 1
     {
         echo "# Сгенерировано xpro.sh — GeoIP для админ-панелей."
         echo "# Используется ТОЛЬКО в location панели 3x-ui и дашборда Fail2ban."
@@ -1763,7 +2133,7 @@ geoip_write_conf() {
         echo 'geo $xpro_whitelisted {'
         echo "    default 0;"
         echo "    127.0.0.1 1;"
-        { server_ips; whitelist_list; } | sort -u | while read -r ip; do
+        { server_ips; printf '%s\n' "$trusted"; } | sort -u | while read -r ip; do
             [[ -n "$ip" ]] && echo "    ${ip} 1;"
         done
         echo "}"
@@ -1778,17 +2148,28 @@ geoip_write_conf() {
 }
 
 # Подготовка GeoIP: модуль, база, переменные, автообновление. nginx применяет apply_nginx.
+write_geoip_updater() {
+    local tmp
+    tmp=$(mktemp "${GEOIP_UPDATER}.XXXXXXXX") || return 1
+    {
+        printf '#!/bin/bash\nset -uo pipefail\nGEOIP_DB=%q\n' "$GEOIP_DB"
+        declare -f geoip_download_db
+        printf 'geoip_download_db\n'
+    } > "$tmp" || return 1
+    chmod 755 "$tmp" && mv -fT -- "$tmp" "$GEOIP_UPDATER"
+}
+
 geoip_enable() {
     msg_inf "Настройка GeoIP-защиты админ-панелей..." "Setting up GeoIP protection for the admin panels..."
     export DEBIAN_FRONTEND=noninteractive
-    if ! apt-get install -y libnginx-mod-http-geoip2 >/dev/null 2>&1; then
+    if ! apt-get install -y libnginx-mod-http-geoip2 python3-maxminddb >/dev/null 2>&1; then
         msg_wrn "Не удалось установить libnginx-mod-http-geoip2 — GeoIP не включён." "Failed to install libnginx-mod-http-geoip2 — GeoIP is not enabled."; return 1
     fi
     if [[ ! -s "$GEOIP_DB" ]] && ! geoip_download_db; then
         msg_wrn "Не удалось скачать базу DB-IP — GeoIP не включён." "Failed to download the DB-IP database — GeoIP is not enabled."; return 1
     fi
 
-    geoip_write_conf
+    geoip_write_conf || return 1
     if ! nginx -t >/dev/null 2>&1; then
         nginx -t
         rm -f "$GEOIP_CONF"
@@ -1796,20 +2177,7 @@ geoip_enable() {
     fi
 
     # Ежемесячное обновление базы (nginx перечитывает её сам: auto_reload)
-    cat > "$GEOIP_UPDATER" <<EOF
-#!/bin/bash
-# Обновление базы DB-IP Country Lite (создано xpro.sh)
-tmp=\$(mktemp -d)
-for ym in "\$(date +%Y-%m)" "\$(date -d "\$(date +%Y-%m-15) -1 month" +%Y-%m)"; do
-    if wget -q -T 60 -O "\$tmp/db.mmdb.gz" "https://download.db-ip.com/free/dbip-country-lite-\${ym}.mmdb.gz" \\
-       && gunzip -f "\$tmp/db.mmdb.gz" && [ "\$(stat -c %s "\$tmp/db.mmdb")" -gt 500000 ]; then
-        install -m 644 "\$tmp/db.mmdb" "${GEOIP_DB}"
-        break
-    fi
-done
-rm -rf "\$tmp"
-EOF
-    chmod 755 "$GEOIP_UPDATER"
+    write_geoip_updater || return 1
     printf 'SHELL=/bin/bash\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n17 4 3 * * root %s >/dev/null 2>&1\n' \
         "$GEOIP_UPDATER" > "$GEOIP_CRON"
     chmod 644 "$GEOIP_CRON"
@@ -1820,32 +2188,34 @@ EOF
 
 geoip_disable() {
     GEOIP_ENABLED="n"
-    save_state
     apply_nginx                       # убирает проверку из location панели и дашборда
     rm -f "$GEOIP_CONF" "$GEOIP_UPDATER" "$GEOIP_CRON"
-    nginx -t >/dev/null 2>&1 && systemctl reload nginx
+    nginx -t && systemctl reload nginx && save_state || return 1
     msg_ok "GeoIP-защита отключена. Whitelist сохранён." "GeoIP protection disabled. The whitelist is kept."
 }
 
 # Применить изменения whitelist к работающему nginx
 geoip_reload() {
     [[ $GEOIP_ENABLED == y ]] || return 0
-    geoip_write_conf
-    if nginx -t >/dev/null 2>&1; then
-        systemctl reload nginx && msg_ok "Whitelist применён." "Whitelist applied."
+    local old
+    old=$(mktemp) || return 1
+    cp -p "$GEOIP_CONF" "$old" || { rm -f "$old"; return 1; }
+    if geoip_write_conf && nginx -t && systemctl reload nginx; then
+        rm -f "$old"; msg_ok "Whitelist применён." "Whitelist applied."
     else
-        nginx -t
-        msg_wrn "Nginx не принял новый whitelist — проверьте ${WHITELIST_FILE}." "Nginx rejected the new whitelist — check ${WHITELIST_FILE}."
+        cp -p "$old" "$GEOIP_CONF" && rm -f "$old" || return 1
+        nginx -t && systemctl reload nginx || return 1
+        msg_wrn "Новый whitelist отклонён." "New whitelist rejected."; return 1
     fi
 }
 
 geoip_status() {
     if [[ $GEOIP_ENABLED == y ]]; then
-        say "  GeoIP-защита: \e[1;32mвключена\e[0m (разрешена страна ${GEOIP_ALLOW_COUNTRY} + whitelist)" "  GeoIP protection: \e[1;32menabled\e[0m (allowed country ${GEOIP_ALLOW_COUNTRY} + whitelist)"
+        say "  GeoIP-защита: ${ESC}[1;32mвключена${ESC}[0m (разрешена страна ${GEOIP_ALLOW_COUNTRY} + whitelist)" "  GeoIP protection: ${ESC}[1;32menabled${ESC}[0m (allowed country ${GEOIP_ALLOW_COUNTRY} + whitelist)"
         [[ -f "$GEOIP_DB" ]] && say "  База: ${GEOIP_DB} от $(date -r "$GEOIP_DB" '+%d.%m.%Y')" \
                                     "  Database: ${GEOIP_DB}, dated $(date -r "$GEOIP_DB" '+%d.%m.%Y')"
     else
-        say "  GeoIP-защита: \e[1;33mвыключена\e[0m" "  GeoIP protection: \e[1;33mdisabled\e[0m"
+        say "  GeoIP-защита: ${ESC}[1;33mвыключена${ESC}[0m" "  GeoIP protection: ${ESC}[1;33mdisabled${ESC}[0m"
     fi
     say "  Всегда разрешены: 127.0.0.1 и адреса сервера ($(server_ips | paste -sd' '))" "  Always allowed: 127.0.0.1 and the server addresses ($(server_ips | paste -sd' '))"
     echo "  Whitelist:"
@@ -1860,7 +2230,7 @@ action_geoip() {
     local c ip
     while true; do
         echo
-        say "\e[1;32m── GeoIP и Whitelist (панель 3x-ui и дашборд) ──\e[0m" "\e[1;32m── GeoIP and Whitelist (3x-ui panel and dashboard) ──\e[0m"
+        say "${ESC}[1;32m── GeoIP и Whitelist (панель 3x-ui и дашборд) ──${ESC}[0m" "${ESC}[1;32m── GeoIP and Whitelist (3x-ui panel and dashboard) ──${ESC}[0m"
         geoip_status
         echo
         say "  [1] Включить GeoIP-защиту" "  [1] Enable GeoIP protection"
@@ -1869,7 +2239,7 @@ action_geoip() {
         say "  [4] Удалить IP из whitelist" "  [4] Remove an IP from the whitelist"
         say "  [5] Обновить базу GeoIP" "  [5] Update the GeoIP database"
         say "  [0] Назад" "  [0] Back"
-        read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c
+        read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || input_closed
         if [[ $INSTALLED == n && "$c" =~ ^[125]$ ]]; then
             msg_wrn "GeoIP защищает панель и дашборд — сначала установите 3x-ui (пункт [1] главного меню)." "GeoIP protects the panel and dashboard — install 3x-ui first (item [1] of the main menu)."
             msg_inf "Whitelist можно заполнить уже сейчас (пункты [3] и [4]): он применится при включении." "The whitelist can be filled right now (items [3] and [4]): it is applied when GeoIP is enabled."
@@ -1879,19 +2249,12 @@ action_geoip() {
             1)  msg_wrn "Если вы сами не в ${GEOIP_ALLOW_COUNTRY} и вашего IP нет в whitelist — панель перестанет открываться." "If you are not in ${GEOIP_ALLOW_COUNTRY} yourself and your IP is not whitelisted, the panel will stop opening."
                 msg_wrn "Вернуть доступ можно будет по SSH: это меню, пункт [2]." "Access can be restored over SSH: this menu, item [2]."
                 whitelist_ask
-                if geoip_enable; then save_state; apply_nginx; fi ;;
+                if geoip_enable; then apply_nginx && save_state; fi ;;
             2)  geoip_disable ;;
             3)  askl ip "IP или подсеть" "IP or subnet"
-                [[ -n "$ip" ]] && whitelist_add "$ip" && geoip_reload ;;
+                [[ -n "$ip" ]] && whitelist_add "$ip" ;;
             4)  askl ip "IP или подсеть для удаления" "IP or subnet to remove"
-                if [[ -n "$ip" && -f "$WHITELIST_FILE" ]] && grep -qxF "$ip" "$WHITELIST_FILE"; then
-                    grep -vxF "$ip" "$WHITELIST_FILE" > "${WHITELIST_FILE}.tmp"
-                    mv -f "${WHITELIST_FILE}.tmp" "$WHITELIST_FILE"
-                    msg_ok "Удалён: $ip" "Removed: $ip"
-                    geoip_reload
-                else
-                    msg_wrn "Такого адреса в whitelist нет." "No such address in the whitelist."
-                fi ;;
+                [[ -z "$ip" ]] || change_whitelist del "$ip" || msg_wrn "Whitelist не изменён." "Whitelist unchanged." ;;
             5)  geoip_download_db || msg_wrn "Не удалось скачать базу." "Failed to download the database." ;;
             0)  return ;;
             *)  msg_wrn "Нет такого пункта." "No such item." ;;
@@ -2070,12 +2433,12 @@ dash_ask_credentials() {
     DASH_PASS_GENERATED="n"
     local again
     while true; do
-        read -rsp "$(L "Пароль дашборда (не короче 10 символов, Enter = сгенерировать): " "Dashboard password (at least 10 characters, Enter = generate): ")" DASH_PASS; echo
+        read -rsp "$(L "Пароль дашборда (не короче 10 символов, Enter = сгенерировать): " "Dashboard password (at least 10 characters, Enter = generate): ")" DASH_PASS || input_closed; echo
         if [[ -z "$DASH_PASS" ]]; then
             DASH_PASS=$(gen_random_string 20); DASH_PASS_GENERATED="y"; break
         fi
         if (( ${#DASH_PASS} < 10 )); then msg_wrn "Пароль слишком короткий." "The password is too short."; continue; fi
-        read -rsp "$(L "Повторите пароль: " "Repeat the password: ")" again; echo
+        read -rsp "$(L "Повторите пароль: " "Repeat the password: ")" again || input_closed; echo
         [[ "$DASH_PASS" == "$again" ]] && break
         msg_wrn "Пароли не совпадают." "Passwords do not match."
     done
@@ -2678,8 +3041,7 @@ cat >"$tmp" <<HTML
 </div>
 HTML
 
-chmod 644 "$tmp"
-mv -f "$tmp" "$OUT_FILE"     # атомарная замена: страница никогда не получит половину файла
+chown root:www-data "$tmp" && chmod 640 "$tmp" && mv -fT "$tmp" "$OUT_FILE" || exit 1     # атомарная замена: страница никогда не получит половину файла
 trap - EXIT
 GEN_EOF
     chmod 755 "$DASH_GEN"
@@ -2688,19 +3050,19 @@ GEN_EOF
 # ─── Меню [4]: Fail2ban и дашборд ────────────────────────────────────────────
 f2b_status() {
     if command -v fail2ban-client >/dev/null 2>&1 && fail2ban-client ping >/dev/null 2>&1; then
-        say "  Fail2ban: \e[1;32mработает\e[0m ($(fail2ban-client status 2>/dev/null | sed -nE 's/.*Jail list:[[:space:]]*//p'))" "  Fail2ban: \e[1;32mrunning\e[0m ($(fail2ban-client status 2>/dev/null | sed -nE 's/.*Jail list:[[:space:]]*//p'))"
+        say "  Fail2ban: ${ESC}[1;32mработает${ESC}[0m ($(fail2ban-client status 2>/dev/null | sed -nE 's/.*Jail list:[[:space:]]*//p'))" "  Fail2ban: ${ESC}[1;32mrunning${ESC}[0m ($(fail2ban-client status 2>/dev/null | sed -nE 's/.*Jail list:[[:space:]]*//p'))"
     elif command -v fail2ban-client >/dev/null 2>&1; then
-        say "  Fail2ban: \e[1;33mустановлен, не запущен\e[0m" "  Fail2ban: \e[1;33minstalled, not running\e[0m"
+        say "  Fail2ban: ${ESC}[1;33mустановлен, не запущен${ESC}[0m" "  Fail2ban: ${ESC}[1;33minstalled, not running${ESC}[0m"
     else
-        say "  Fail2ban: \e[1;33mне установлен\e[0m" "  Fail2ban: \e[1;33mnot installed\e[0m"
+        say "  Fail2ban: ${ESC}[1;33mне установлен${ESC}[0m" "  Fail2ban: ${ESC}[1;33mnot installed${ESC}[0m"
     fi
     if [[ -n "$F2B_PATH" ]]; then
         local dash_login
         dash_login=$(cut -d: -f1 "$DASH_HTPASSWD" 2>/dev/null | head -1)
-        say "  Дашборд:  \e[1;34mhttps://${MAIN_DOMAIN}/${F2B_PATH}/\e[0m (логин: ${dash_login})" \
-            "  Dashboard: \e[1;34mhttps://${MAIN_DOMAIN}/${F2B_PATH}/\e[0m (login: ${dash_login})"
+        say "  Дашборд:  ${ESC}[1;34mhttps://${MAIN_DOMAIN}/${F2B_PATH}/${ESC}[0m (логин: ${dash_login})" \
+            "  Dashboard: ${ESC}[1;34mhttps://${MAIN_DOMAIN}/${F2B_PATH}/${ESC}[0m (login: ${dash_login})"
     else
-        say "  Дашборд:  \e[1;33mне установлен\e[0m" "  Dashboard: \e[1;33mnot installed\e[0m"
+        say "  Дашборд:  ${ESC}[1;33mне установлен${ESC}[0m" "  Dashboard: ${ESC}[1;33mnot installed${ESC}[0m"
     fi
 }
 
@@ -2720,8 +3082,7 @@ f2b_dash_setup() {
     dash_ask_credentials
     f2b_install || msg_wrn "Fail2ban не настроен — дашборд будет без данных." "Fail2ban is not configured — the dashboard will have no data."
     if dash_install; then
-        save_state
-        apply_nginx
+        apply_nginx && save_state || return 1
         dash_selftest
         summary_append_dash
         echo
@@ -2739,7 +3100,7 @@ action_f2b() {
     local c
     while true; do
         echo
-        say "\e[1;32m── Fail2ban и дашборд ──\e[0m" "\e[1;32m── Fail2ban and dashboard ──\e[0m"
+        say "${ESC}[1;32m── Fail2ban и дашборд ──${ESC}[0m" "${ESC}[1;32m── Fail2ban and dashboard ──${ESC}[0m"
         f2b_status
         echo
         say "  [1] Установить / обновить Fail2ban и дашборд" "  [1] Install / update Fail2ban and the dashboard"
@@ -2748,7 +3109,7 @@ action_f2b() {
         say "  [4] Удалить Fail2ban и дашборд" "  [4] Remove Fail2ban and the dashboard"
         say "  [5] Установить / обновить только Fail2ban (без дашборда)" "  [5] Install / update Fail2ban only (no dashboard)"
         say "  [0] Назад" "  [0] Back"
-        read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c
+        read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || input_closed
         if [[ $INSTALLED == n && "$c" =~ ^[123]$ ]]; then
             msg_wrn "Дашборду нужна установленная 3x-ui (пункт [1] главного меню)." "The dashboard requires an installed 3x-ui (item [1] of the main menu)."
             msg_inf "Сам Fail2ban можно поставить уже сейчас — пункт [5]." "Fail2ban itself can be installed right now — item [5]."
@@ -2768,10 +3129,10 @@ action_f2b() {
                 fi
                 DASH_PASS="" ;;
             3)  confirml "Удалить дашборд Fail2ban?" "Remove the Fail2ban dashboard?" n || continue
-                dash_remove_files; save_state; apply_nginx
+                dash_remove_files; apply_nginx && save_state
                 msg_ok "Дашборд удалён." "Dashboard removed." ;;
             4)  confirml "Удалить Fail2ban вместе с дашбордом?" "Remove Fail2ban together with the dashboard?" n || continue
-                if [[ $INSTALLED == y ]]; then dash_remove_files; save_state; apply_nginx; fi
+                if [[ $INSTALLED == y ]]; then dash_remove_files; apply_nginx && save_state; fi
                 systemctl stop fail2ban 2>/dev/null
                 apt-get purge -y fail2ban >/dev/null 2>&1
                 rm -rf /etc/fail2ban
@@ -2811,12 +3172,12 @@ collect_install_settings() {
     done
     PANEL_PASS_GENERATED=n
     while true; do
-        read -rsp "$(L "Пароль панели (Enter = сгенерировать): " "Panel password (Enter = generate): ")" PANEL_PASS; echo
+        read -rsp "$(L "Пароль панели (Enter = сгенерировать): " "Panel password (Enter = generate): ")" PANEL_PASS || input_closed; echo
         if [[ -z "$PANEL_PASS" ]]; then
             PANEL_PASS=$(gen_random_string 20); PANEL_PASS_GENERATED=y; break
         fi
         local again
-        read -rsp "$(L "Повторите пароль: " "Repeat the password: ")" again; echo
+        read -rsp "$(L "Повторите пароль: " "Repeat the password: ")" again || input_closed; echo
         [[ "$PANEL_PASS" == "$again" ]] && break
         msg_wrn "Пароли не совпадают." "Passwords do not match."
     done
@@ -2901,11 +3262,36 @@ check_dns() {
 
 # UFW: только SSH, 80, 443. Панель, подписка и inbounds — на loopback за nginx.
 # Старые правила сбрасываются (ufw сам делает их бэкап в /etc/ufw).
+ssh_access_ports() {
+    local listeners sessions ports peer clientport address port extra configured
+    listeners=$(ss -H -ltnp) || return 1
+    sessions=$(ss -H -tnp state established) || return 1
+    # ss -ltnp: state, queues, local. С фильтром state столбца state нет.
+    ports=$(awk '/"sshd(-session|-auth)?"/ {p=$4; sub(/^.*:/,"",p); print p}' <<< "$listeners"
+        awk '/"sshd(-session|-auth)?"/ {p=($1 ~ /^[0-9]+$/ ? $3 : $4); sub(/^.*:/,"",p); print p}' <<< "$sessions")
+    if [[ -n ${SSH_CONNECTION:-} ]]; then
+        read -r peer clientport address port extra <<< "$SSH_CONNECTION"
+        [[ -z "$extra" && "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || return 1
+        # Этот установщик ниже отключает IPv6 на хосте.
+        [[ "$address" != *:* || "$address" == ::ffff:*.* ]] || return 1
+        ports+=$'\n'"$port"
+    fi
+    local unit_sockets
+    unit_sockets=$(systemctl show -p Listen --value ssh.socket sshd.socket 2>/dev/null) || :
+    configured=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}') || :
+    # Для socket activation важен реальный слушатель, включая сокеты PID 1.
+    while read -r port; do
+        [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || continue
+        if awk -v p="$port" '$4 ~ (":" p "$"){ok=1} END{exit !ok}' <<< "$listeners"; then ports+=$'\n'"$port"; fi
+    done < <(sed -nE 's/^.*:([0-9]+) \(Stream\)$/\1/p' <<< "$unit_sockets")
+    [[ "$ports" =~ [0-9] ]] || return 1
+    printf '%s\n' "$ports" "$configured" | awk '/^[1-9][0-9]*$/ && $1<=65535 && !seen[$1]++'
+}
+
 setup_firewall() {
     msg_inf "Настройка UFW..." "Configuring UFW..."
     local ssh_ports p
-    ssh_ports=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}')
-    [[ -z "$ssh_ports" ]] && ssh_ports=22
+    ssh_ports=$(ssh_access_ports) || die "Порт SSH не подтверждён. UFW не изменён." "Cannot confirm SSH port. UFW unchanged."
 
     # Только IPv4: ufw не создаёт правила (v6) и блокирует весь входящий IPv6
     sed -i -E 's/^IPV6=.*/IPV6=no/' /etc/default/ufw
@@ -2914,12 +3300,12 @@ setup_firewall() {
     ufw default deny incoming  >/dev/null
     ufw default allow outgoing >/dev/null
     for p in $ssh_ports; do
-        ufw allow "${p}/tcp" >/dev/null
+        ufw allow "${p}/tcp" >/dev/null || die "UFW: ошибка разрешения SSH $p." "UFW failed to allow SSH $p."
         [[ "$p" != "22" ]] && msg_wrn "SSH слушает нестандартный порт ${p} — он оставлен открытым." "SSH listens on a non-standard port ${p} — it is left open."
     done
     [[ $PORT80_MODE != closed ]] && ufw allow 80/tcp >/dev/null
     ufw allow 443/tcp >/dev/null
-    ufw --force enable >/dev/null
+    ufw --force enable >/dev/null || die "Не удалось включить UFW." "Failed to enable UFW."
     if [[ $PORT80_MODE == closed ]]; then
         msg_ok "UFW: открыты только SSH(${ssh_ports//$'\n'/,}) и 443; порт 80 закрыт." "UFW: only SSH(${ssh_ports//$'\n'/,}) and 443 are open; port 80 is closed."
     else
@@ -2952,128 +3338,223 @@ XPRO_MIN_SPEED="${XPRO_MIN_SPEED:-153600}"      # байт/с; ниже этог
 
 # fetch_progress URL ФАЙЛ [МИН_СКОРОСТЬ] — загрузка с докачкой и шкалой (проценты видны всё время)
 fetch_progress() {
-    local args=(-fL --connect-timeout 10 -C - --progress-bar -o "$2")
-    (( ${3:-0} > 0 )) && args+=(--speed-limit "$3" --speed-time 20)
-    curl "${args[@]}" "$1"
+    local url="$1" out="$2" speed="$3" rc status
+    local args=(--proto '=https' --proto-redir '=https' -fL --connect-timeout 10 --max-time 300 --progress-bar)
+    (( speed == 0 )) || args+=(--speed-limit "$speed" --speed-time 20)
+    if [[ -s "$out" ]]; then
+        rc=0
+        status=$(curl "${args[@]}" -C - -w '%{http_code}' -o "$out" "$url") || rc=$?
+        if [[ "$status" == 206 ]]; then return "$rc"; fi
+        if [[ "$status" != 200 && "$status" != 416 && $rc != 33 ]]; then return 1; fi
+        : > "$out" || return 1
+    fi
+    curl "${args[@]}" -o "$out" "$url"
 }
 
 # xui_archive_ok ФАЙЛ SHA256 — целый ли архив (по контрольной сумме, а без неё — по структуре)
 xui_archive_ok() {
-    [[ -s "$1" ]] || return 1
-    if [[ -n "$2" ]]; then
-        [[ "$(sha256sum "$1" | cut -d' ' -f1)" == "$2" ]]
-    else
-        tar -tzf "$1" >/dev/null 2>&1
-    fi
+    local sum
+    [[ "$2" =~ ^[0-9a-f]{64}$ && -f "$1" && ! -L "$1" ]] || return 1
+    sum=$(sha256sum -- "$1") && [[ "${sum%% *}" == "$2" ]]
 }
 
-# download_xui ТЕГ АРХИТЕКТУРА ФАЙЛ
-download_xui() {
-    local tag="$1" name="x-ui-linux-${2}.tar.gz" out="$3" meta sha size have src label min n=0
-    local direct="https://github.com/MHSanaei/3x-ui/releases/download/${tag}/x-ui-linux-${2}.tar.gz"
-
-    # Контрольную сумму и размер берём у GitHub напрямую — это маленький запрос, он проходит и на медленном канале
-    meta=$(curl -Ls --max-time 15 "https://api.github.com/repos/MHSanaei/3x-ui/releases/tags/${tag}" 2>/dev/null)
-    sha=$(jq -r --arg n "$name" '.assets[]? | select(.name == $n) | .digest // empty' <<<"$meta" 2>/dev/null)
-    sha="${sha#sha256:}"
-    [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || sha=""
-    size=$(jq -r --arg n "$name" '.assets[]? | select(.name == $n) | .size // empty' <<<"$meta" 2>/dev/null)
-    [[ "$size" =~ ^[0-9]+$ ]] || size=0
-
-    # Архив уже лежит на месте и цел (например, скачан заранее) — качать нечего
-    if xui_archive_ok "$out" "$sha"; then
-        msg_ok "Архив 3x-ui уже скачан и проверен." "The 3x-ui archive is already downloaded and verified."
-        return 0
-    fi
-
-    local sources=("GitHub|${direct}|${XPRO_MIN_SPEED}")
-    if [[ -n "$sha" ]]; then
-        for src in $XPRO_MIRRORS; do sources+=("$(L "зеркало" "mirror") ${src#https://}|${src}${direct}|${XPRO_MIN_SPEED}"); done
-    else
-        msg_wrn "GitHub не сообщил контрольную сумму архива — зеркала не используются, качаю только напрямую." \
-                "GitHub did not provide the archive checksum — mirrors are not used, downloading directly only."
-    fi
-    sources+=("GitHub $(L "(без ограничения по скорости)" "(no speed limit)")|${direct}|0")
-
-    (( size > 0 )) && msg_inf "Размер архива: $(( size / 1048576 )) МБ. Шкала ниже показывает ход загрузки." \
-                              "Archive size: $(( size / 1048576 )) MB. The bar below shows the download progress."
-    for src in "${sources[@]}"; do
-        n=$(( n + 1 ))
-        label="${src%%|*}"; min="${src##*|}"; src="${src#*|}"; src="${src%|*}"
-
-        # Файл докачан до конца, но проверку не прошёл — он испорчен, начинаем с нуля
-        have=$(stat -c %s "$out" 2>/dev/null || echo 0)
-        if (( have > 0 )) && { [[ -z "$sha" ]] || (( size > 0 && have >= size )); }; then rm -f "$out"; have=0; fi
-
-        if (( have > 0 )); then
-            msg_inf "Источник ${n}/${#sources[@]}: ${label} — продолжаю с $(( have / 1048576 )) МБ" \
-                    "Source ${n}/${#sources[@]}: ${label} — resuming from $(( have / 1048576 )) MB"
-        else
-            msg_inf "Источник ${n}/${#sources[@]}: ${label}" "Source ${n}/${#sources[@]}: ${label}"
-        fi
-
-        fetch_progress "$src" "$out" "$min"
-        if xui_archive_ok "$out" "$sha"; then
-            msg_ok "Архив 3x-ui скачан${sha:+, контрольная сумма совпала}." \
-                   "The 3x-ui archive is downloaded${sha:+, checksum verified}."
+# download_xui ТЕГ АРХИТЕКТУРА ФАЙЛ SHA256 РАЗМЕР
+download_xui() (
+    local tag="$1" arch="$2" out="$3" sha="$4" size="$5" part src speed
+    local url="https://github.com/MHSanaei/3x-ui/releases/download/$tag/x-ui-linux-$arch.tar.gz"
+    [[ "$sha" =~ ^[0-9a-f]{64}$ && "$size" =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ "$XPRO_MIN_SPEED" =~ ^(0|[1-9][0-9]{0,8})$ ]] || return 1
+    umask 077
+    local work
+    work=$(mktemp -d -- "$(dirname "$out")/.download.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    part="$work/archive.part"
+    local sources=("$url") mirrors=()
+    read -r -a mirrors <<< "$XPRO_MIRRORS"
+    for src in "${mirrors[@]}"; do
+        [[ "$src" == https://* ]] && sources+=("${src%/}/$url")
+    done
+    sources+=("$url")
+    local i have resumed
+    for i in "${!sources[@]}"; do
+        speed="$XPRO_MIN_SPEED"
+        (( i + 1 == ${#sources[@]} )) && speed=0
+        msg_inf "Источник $((i+1))/${#sources[@]}." "Source $((i+1))/${#sources[@]}."
+        resumed=n; [[ -s "$part" ]] && resumed=y
+        fetch_progress "${sources[i]}" "$part" "$speed" || :
+        have=$(stat -c %s -- "$part" 2>/dev/null) || continue
+        if [[ "$have" == "$size" ]] && xui_archive_ok "$part" "$sha"; then
+            mv -fT -- "$part" "$out" || return 1
             return 0
         fi
-
-        have=$(stat -c %s "$out" 2>/dev/null || echo 0)
-        if (( size > 0 && have >= size )); then
-            msg_wrn "${label}: файл скачан, но контрольная сумма НЕ совпала — он отброшен." \
-                    "${label}: the file was downloaded but the checksum does NOT match — it was discarded."
-            rm -f "$out"
-        else
-            msg_wrn "${label}: слишком медленно или обрыв — пробую следующий источник." \
-                    "${label}: too slow or interrupted — trying the next source."
+        if (( have >= size )); then
+            rm -f -- "$part" || return 1
+            if [[ "$resumed" == y ]]; then
+                fetch_progress "${sources[i]}" "$part" "$speed" || :
+                if xui_archive_ok "$part" "$sha"; then mv -fT -- "$part" "$out"; return $?; fi
+                rm -f -- "$part" || return 1
+            fi
         fi
     done
-    rm -f "$out"
+    msg_wrn "Проверенный архив 3x-ui не получен." "No verified 3x-ui archive received."
     return 1
+)
+
+# Загружаем в приватный каталог до остановки рабочей панели.
+prepare_panel() {
+    local stage="$1" arch tag meta digest size asset
+    arch=$(_arch) || return 1
+    if [[ -n ${XPRO_3XUI_TAG:-} || -n ${XPRO_3XUI_SHA256:-} || -n ${XPRO_3XUI_SIZE:-} ]]; then
+        tag=${XPRO_3XUI_TAG:-}; digest="sha256:${XPRO_3XUI_SHA256:-}"; size=${XPRO_3XUI_SIZE:-}
+        [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && "$size" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+    else
+        meta=$(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 8 --max-time 30 \
+            https://api.github.com/repos/MHSanaei/3x-ui/releases/latest) || return 1
+        tag=$(jq -er '.tag_name' <<< "$meta") || return 1
+        asset=$(jq -ce --arg name "x-ui-linux-$arch.tar.gz" \
+            '[.assets[] | select(.name == $name)] | select(length == 1) | .[0]' <<< "$meta") || return 1
+        digest=$(jq -er '.digest | select(type=="string" and test("^sha256:[0-9a-f]{64}$"))' <<< "$asset") ||
+            { msg_wrn "GitHub не вернул SHA-256." "GitHub did not return SHA-256."; return 1; }
+        size=$(jq -er '.size | select(type=="number" and . > 0 and . == floor)' <<< "$asset") || return 1
+    fi
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || return 1
+    download_xui "$tag" "$arch" "$stage/archive" "${digest#sha256:}" "$size" || return 1
+    tar -xzf "$stage/archive" -C "$stage" || return 1
+    rm -f -- "$stage/archive"
+    local tree="$stage/x-ui" unit=x-ui.service
+    [[ -f "$tree/x-ui.service.debian" ]] && unit=x-ui.service.debian
+    [[ -s "$tree/$unit" && -f "$tree/x-ui" ]] || return 1
+    chmod +x "$tree/x-ui" "$tree"/bin/xray-linux-* || return 1
+    if [[ "$arch" =~ ^armv[567]$ && -f "$tree/bin/xray-linux-$arch" ]]; then
+        mv "$tree/bin/xray-linux-$arch" "$tree/bin/xray-linux-arm" || return 1
+    fi
+    "$tree/x-ui" -v >/dev/null || return 1
+    cp "$tree/$unit" "$stage/unit" || return 1
+    if ! curl -fsSL --max-time 30 -o "$stage/menu" \
+        "https://raw.githubusercontent.com/MHSanaei/3x-ui/$tag/x-ui.sh" || ! bash -n "$stage/menu"; then
+        rm -f "$stage/menu"
+        msg_wrn "Штатное меню не обновлено." "Stock menu was not updated."
+    fi
 }
 
 install_panel() {
-    local arch tag url
-    arch=$(_arch)
-
-    tag=$(curl -Ls "https://api.github.com/repos/MHSanaei/3x-ui/releases/latest" \
-          | grep -m1 '"tag_name":' | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')
-    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]] || die "Не удалось получить версию 3x-ui с GitHub." "Failed to get the 3x-ui version from GitHub."
-
-    msg_inf "Установка 3x-ui ${tag} (${arch})..." "Installing 3x-ui ${tag} (${arch})..."
-    url="https://github.com/MHSanaei/3x-ui/releases/download/${tag}/x-ui-linux-${arch}.tar.gz"
-    download_xui "$tag" "$arch" /tmp/x-ui.tar.gz \
-        || die "Не удалось скачать 3x-ui ни с GitHub, ни с зеркал: $url" "Failed to download 3x-ui from GitHub or the mirrors: $url"
-    tar -xzf /tmp/x-ui.tar.gz -C /usr/local/ || die "Ошибка распаковки архива" "Archive extraction failed"
-    rm -f /tmp/x-ui.tar.gz
-
-    chmod +x "$XUI_DIR/x-ui" "$XUI_DIR"/bin/xray-linux-* 2>/dev/null
-    # В архивах для armv5/6/7 бинарник xray переименовывается (как в официальном install.sh)
-    if [[ "$arch" =~ ^armv[567]$ && -f "$XUI_DIR/bin/xray-linux-${arch}" ]]; then
-        mv "$XUI_DIR/bin/xray-linux-${arch}" "$XUI_DIR/bin/xray-linux-arm"
+    local stage="$1"
+    if [[ -e "$XUI_DIR" ]]; then
+        if [[ ${keep_panel_files:-n} == y ]]; then
+            cp -an -- "$XUI_DIR/." "$stage/x-ui/" || return 1
+        fi
+        mv -T "$XUI_DIR" "$stage/previous" || return 1
     fi
+    mv -T "$stage/x-ui" "$XUI_DIR" || return 1
+    install -m 644 "$stage/unit" /etc/systemd/system/x-ui.service || return 1
+    if [[ -s "$stage/menu" ]]; then install -m 755 "$stage/menu" /usr/bin/x-ui || return 1; fi
+    systemctl daemon-reload && systemctl enable x-ui
+}
 
-    # Штатная утилита управления `x-ui` — не критична
-    if wget -q --show-progress -O /usr/bin/x-ui https://raw.githubusercontent.com/MHSanaei/3x-ui/main/x-ui.sh; then
-        chmod +x /usr/bin/x-ui
-    else
-        msg_wrn "Не удалось скачать x-ui.sh (штатное меню панели), продолжаю без него." "Failed to download x-ui.sh (the stock panel menu), continuing without it."
+backup_db() {
+    local dest="$1"
+    local tmp
+    tmp=$(mktemp "${dest}.XXXXXXXX") || return 1
+    if sqlite3 -readonly -bail -cmd '.timeout 10000' "$XUIDB" ".backup '$tmp'" &&
+       [[ "$(sqlite3 -readonly -bail "$tmp" 'PRAGMA integrity_check;')" == ok ]] &&
+       mv -fT -- "$tmp" "$dest"; then return 0; fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+# Вызывается в подоболочке. Снимок хранится до подтверждения операции.
+begin_change() {
+    local mode="$1" path
+    change_dir=$(mktemp -d /root/xpro-change.XXXXXXXX) || return 1
+    change_paths=(/etc/nginx "$STATE_DIR")
+    if [[ "$mode" == release ]]; then
+        change_paths+=(/etc/systemd/system/x-ui.service /usr/bin/x-ui)
+
     fi
+    was_panel=n; was_nginx=n; was_enabled=n
+    systemctl is-active --quiet x-ui && was_panel=y
+    systemctl is-enabled --quiet x-ui && was_enabled=y
+    systemctl is-active --quiet nginx && was_nginx=y
+    if [[ ! -d /etc/x-ui ]]; then touch "$change_dir/no-data" || return 1; fi
+    mkdir "$change_dir/files" || return 1
+    for path in "${change_paths[@]}"; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            cp -a --parents -- "$path" "$change_dir/files" || return 1
+        fi
+    done
+    if [[ -f "$XUIDB" ]]; then backup_db "$change_dir/db" || return 1; fi
+    msg_inf "Снимок: $change_dir" "Snapshot: $change_dir"
+    trap 'finish_change $?' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+}
 
-    # systemd unit: в новых релизах — x-ui.service.debian, в старых — x-ui.service
-    if   [[ -f "$XUI_DIR/x-ui.service.debian" ]]; then cp -f "$XUI_DIR/x-ui.service.debian" /etc/systemd/system/x-ui.service
-    elif [[ -f "$XUI_DIR/x-ui.service" ]];        then cp -f "$XUI_DIR/x-ui.service"        /etc/systemd/system/x-ui.service
-    else die "В архиве не найден systemd unit x-ui." "systemd unit x-ui not found in the archive."; fi
-    systemctl daemon-reload
-    systemctl enable x-ui >/dev/null 2>&1
-    # Панель запускается только после полной настройки, чтобы ни секунды не слушать 0.0.0.0
+finish_change() {
+    local rc="$1" path
+    trap - EXIT INT TERM HUP
+    if (( rc != 0 )); then
+        msg_wrn "Восстановление из $change_dir" "Restoring from $change_dir"
+        if systemctl is-active --quiet x-ui; then systemctl stop x-ui || exit 1; fi
+        if [[ -n "${release_stage:-}" && -d "$release_stage/previous" ]]; then
+            if [[ -e "$XUI_DIR" ]]; then mv "$XUI_DIR" "$release_stage/rejected" || exit 1; fi
+            mv "$release_stage/previous" "$XUI_DIR" || exit 1
+        elif [[ -n "${release_stage:-}" && ! -d "$release_stage/x-ui" && -d "$XUI_DIR" ]]; then
+            mv "$XUI_DIR" "$release_stage/rejected" || exit 1
+        fi
+        mkdir "$change_dir/rejected" || exit 1
+        for path in "${change_paths[@]}"; do
+            if [[ -e "$path" || -L "$path" ]]; then
+                mkdir -p "$change_dir/rejected$(dirname "$path")" || exit 1
+                mv -- "$path" "$change_dir/rejected$path" || exit 1
+            fi
+            if [[ -e "$change_dir/files$path" || -L "$change_dir/files$path" ]]; then
+                cp -a -- "$change_dir/files$path" "$path" || exit 1
+            fi
+        done
+        if [[ -d "$change_dir/old-data" ]]; then
+            if [[ -d /etc/x-ui ]]; then mv /etc/x-ui "$change_dir/new-data" || exit 1; fi
+            mv "$change_dir/old-data" /etc/x-ui || exit 1
+        elif [[ -f "$change_dir/no-data" && -d /etc/x-ui ]]; then
+            mv /etc/x-ui "$change_dir/new-data" || exit 1
+        fi
+        if [[ -f "$change_dir/db" ]]; then
+            sqlite3 -bail "$XUIDB" ".restore '$change_dir/db'" || exit 1
+        fi
+        if [[ -n "${release_stage:-}" ]]; then
+            systemctl daemon-reload || exit 1
+            if [[ $was_enabled == y ]]; then systemctl enable x-ui || exit 1
+            elif systemctl is-enabled --quiet x-ui; then systemctl disable x-ui || exit 1; fi
+        fi
+        if [[ $was_nginx == y ]]; then nginx -t && systemctl reload-or-restart nginx || exit 1
+        elif systemctl is-active --quiet nginx; then systemctl stop nginx || exit 1; fi
+        if [[ $was_panel == y ]]; then systemctl start x-ui || exit 1; fi
+        exit "$rc"
+    fi
+    if [[ -n "${release_stage:-}" ]]; then rm -rf -- "$release_stage"; fi
+    # Сохраняем проверенную SQLite-копию после успешного изменения.
+    rm -rf -- "$change_dir/files"
+    rm -f -- "$change_dir/no-data"
+    [[ -f "$change_dir/db" || -d "$change_dir/old-data" ]] || rmdir "$change_dir"
+    exit 0
+}
+
+stage_release() {
+    release_stage=$(mktemp -d /usr/local/.xpro-release.XXXXXXXX) || return 1
+    if ! prepare_panel "$release_stage"; then
+        rm -rf -- "$release_stage"
+        msg_wrn "Подготовка релиза не удалась." "Release preparation failed."
+        return 1
+    fi
 }
 
 # set_setting KEY VALUE — запись в таблицу settings (key/value)
 set_setting() {
-    sqlite3 "$XUIDB" "DELETE FROM settings WHERE key='$1'; INSERT INTO settings (key,value) VALUES ('$1','$(sq "$2")');" \
-        || die "Ошибка записи настройки $1" "Failed to write setting $1"
+    local sql="" key value
+    while (( $# >= 2 )); do
+        key=$(sq "$1"); value=$(sq "$2"); shift 2
+        sql+="DELETE FROM settings WHERE key='$key'; INSERT INTO settings (key,value) VALUES ('$key','$value');"
+    done
+    (( $# == 0 )) && db_tx "$sql" || die "Ошибка записи настроек." "Failed to write settings."
 }
 
 configure_panel() {
@@ -3083,30 +3564,15 @@ configure_panel() {
     "$XUI_DIR/x-ui" setting -username "$PANEL_USER" -password "$PANEL_PASS" \
         -port "$PANEL_PORT" -webBasePath "$PANEL_PATH" >/dev/null \
         || die "x-ui setting завершился с ошибкой" "x-ui setting failed"
-    "$XUI_DIR/x-ui" migrate >/dev/null 2>&1 || true
+    "$XUI_DIR/x-ui" migrate || die "Ошибка миграции БД" "Database migration failed"
     [[ -f "$XUIDB" ]] || die "База $XUIDB не создана." "Database $XUIDB was not created."
 
     # Панель — только loopback, без собственного TLS: HTTPS и чистый URL даёт nginx
-    set_setting webListen   "127.0.0.1"
-    set_setting webDomain   ""
-    set_setting webCertFile ""
-    set_setting webKeyFile  ""
-
-    # Подписка — loopback, наружу https://домен/секрет/ без портов
-    set_setting subEnable     "true"
-    set_setting subListen     "127.0.0.1"
-    set_setting subPort       "$SUB_PORT"
-    set_setting subDomain     ""
-    set_setting subCertFile   ""
-    set_setting subKeyFile    ""
-    set_setting subPath       "/${SUB_PATH}/"
-    set_setting subURI        "https://${MAIN_DOMAIN}/${SUB_PATH}/"
-    set_setting subJsonEnable "true"
-    set_setting subJsonPath   "/${JSON_PATH}/"
-    set_setting subJsonURI    "https://${MAIN_DOMAIN}/${JSON_PATH}/"
-    set_setting subTitle      "$PROJECT_NAME"      # имя подписки в клиентских приложениях
-    # В названии ссылки — только примечание inbound'а ("🇫🇮 Финляндия"), без email и прочего
-    set_setting remarkTemplate '{{INBOUND}}'
+    set_setting webListen "127.0.0.1" webDomain "" webCertFile "" webKeyFile "" \
+        subEnable true subListen "127.0.0.1" subPort "$SUB_PORT" subDomain "" subCertFile "" subKeyFile "" \
+        subPath "/$SUB_PATH/" subURI "https://$MAIN_DOMAIN/$SUB_PATH/" subJsonEnable true \
+        subJsonPath "/$JSON_PATH/" subJsonURI "https://$MAIN_DOMAIN/$JSON_PATH/" \
+        subTitle "$PROJECT_NAME" remarkTemplate '{{INBOUND}}'
 }
 
 tune_system() {
@@ -3128,11 +3594,12 @@ restart_xui() {
     # Ждём, пока она реально откроет свой порт (до 30 с), иначе Nginx первые секунды отвечает 502.
     local i port="${PANEL_PORT:-}"
     for i in $(seq 1 30); do
-        if systemctl is-active --quiet x-ui && { [[ -z "$port" ]] || port_is_listening "$port"; }; then break; fi
+        if systemctl is-active --quiet x-ui && { [[ -z "$port" ]] || port_is_listening "$port"; }; then
+            msg_ok "x-ui перезапущен." "x-ui restarted."; return 0
+        fi
         sleep 1
     done
-    systemctl is-active --quiet x-ui || die "x-ui не активен: journalctl -u x-ui -n 50" "x-ui is not active: journalctl -u x-ui -n 50"
-    msg_ok "x-ui перезапущен." "x-ui restarted."
+    die "Панель не готова: journalctl -u x-ui -n 50" "Panel not ready: journalctl -u x-ui -n 50"
 }
 
 # ─── Проверка доступности (healthcheck) ──────────────────────────────────────
@@ -3159,8 +3626,8 @@ wait_http() {
     return 1
 }
 
-hc_ok()   { echo -e "  \e[1;32m✔\e[0m $(L "$@")"; }
-hc_fail() { echo -e "  \e[1;31m✘\e[0m $(L "$@")"; }
+hc_ok()   { printf '%s\n' "  ${ESC}[1;32m✔${ESC}[0m $(L "$@")"; }
+hc_fail() { printf '%s\n' "  ${ESC}[1;31m✘${ESC}[0m $(L "$@")"; }
 
 healthcheck() {
     local bad=0 ok_re='^(200|30[1278])$' front=(-k --resolve "${MAIN_DOMAIN}:443:127.0.0.1") a ip
@@ -3224,14 +3691,14 @@ healthcheck() {
         bad=1; hc_fail "Домен ${MAIN_DOMAIN} не резолвится — ссылки снаружи не откроются" \
                        "Domain ${MAIN_DOMAIN} does not resolve — the links will not open from outside"
     elif ! server_ips | grep -qxF "$a"; then
-        say "  \e[1;33m!\e[0m ${MAIN_DOMAIN} указывает на ${a}, а не на адрес этого сервера (за NAT это нормально)" \
-            "  \e[1;33m!\e[0m ${MAIN_DOMAIN} points to ${a}, not to this server's address (normal behind NAT)"
+        say "  ${ESC}[1;33m!${ESC}[0m ${MAIN_DOMAIN} указывает на ${a}, а не на адрес этого сервера (за NAT это нормально)" \
+            "  ${ESC}[1;33m!${ESC}[0m ${MAIN_DOMAIN} points to ${a}, not to this server's address (normal behind NAT)"
     fi
     if [[ $GEOIP_ENABLED == y ]]; then
         ip=$(admin_ip)
         if [[ -n "$ip" ]] && ! whitelist_list | grep -qxF "$ip"; then
-            say "  \e[1;33m!\e[0m GeoIP включён, а вашего IP (${ip}) нет в whitelist: панель и дашборд откроются только из ${GEOIP_ALLOW_COUNTRY}" \
-                "  \e[1;33m!\e[0m GeoIP is on and your IP (${ip}) is not whitelisted: the panel and dashboard open only from ${GEOIP_ALLOW_COUNTRY}"
+            say "  ${ESC}[1;33m!${ESC}[0m GeoIP включён, а вашего IP (${ip}) нет в whitelist: панель и дашборд откроются только из ${GEOIP_ALLOW_COUNTRY}" \
+                "  ${ESC}[1;33m!${ESC}[0m GeoIP is on and your IP (${ip}) is not whitelisted: the panel and dashboard open only from ${GEOIP_ALLOW_COUNTRY}"
         fi
     fi
 
@@ -3289,7 +3756,7 @@ show_results() {
     msg_ok "Сводка сохранена в ${SUMMARY_FILE}" "Summary saved to ${SUMMARY_FILE}"
 }
 
-action_install() {
+action_install() (
     check_os || return
 
     if [[ -f "$XUIDB" || -d "$XUI_DIR" ]]; then
@@ -3297,7 +3764,7 @@ action_install() {
         confirm_danger "Она будет УДАЛЕНА вместе с базой: все подключения и клиенты пропадут, затем начнётся установка с нуля." \
                        "It will be DELETED together with the database: all connections and clients are lost, then a clean install starts." || return
         # Останавливаем сразу, чтобы порты старых подключений можно было выбрать снова
-        systemctl stop x-ui 2>/dev/null || true
+        : # Рабочая панель остаётся доступной до проверки релиза.
     fi
 
     collect_install_settings
@@ -3311,29 +3778,30 @@ action_install() {
     echo
     if ! confirml "Начать установку? (доменов: ${#domains[@]}, подключений: ${#P_PORT[@]})" "Start the installation? (domains: ${#domains[@]}, connections: ${#P_PORT[@]})" y; then
         # Отмена: возвращаем к работе прежнюю установку, если она была
-        [[ -f "$XUIDB" ]] && systemctl start x-ui 2>/dev/null
+        :
         return
     fi
 
     install_packages
     get_server_ip
     check_dns "${domains[@]}"
+    stage_release || return 1
+    begin_change release || return 1
     setup_firewall
 
     msg_inf "Выпуск сертификатов Let's Encrypt..." "Issuing Let's Encrypt certificates..."
     for s in "${domains[@]}"; do
         issue_cert "$s" || die "Не удалось выпустить сертификат для $s (проверьте DNS и порт 80)." "Failed to issue a certificate for $s (check DNS and port 80)."
     done
-    setup_renewal_hooks
+    setup_renewal_hooks || return 1
 
     # Удаление прежней установки (подтверждено выше), база сохраняется в /root
-    systemctl stop x-ui 2>/dev/null || true
-    [[ -f "$XUIDB" ]] && cp -a "$XUIDB" "/root/x-ui.db.bak.$(date +%s)" && msg_inf "Бэкап старой базы сохранён в /root/." "A backup of the old database was saved to /root/."
-    rm -rf "$XUI_DIR" /etc/x-ui /etc/systemd/system/x-ui.service
-
-    install_panel
+    if systemctl is-active --quiet x-ui; then systemctl stop x-ui || return 1; fi
+    if [[ -f "$XUIDB" ]]; then backup_db "$change_dir/db" || return 1; fi
+    if [[ -d /etc/x-ui ]]; then mv /etc/x-ui "$change_dir/old-data" || return 1; fi
+    install_panel "$release_stage" || return 1
+    validate_route_paths "" || return 1
     configure_panel
-    save_state
     detect_schema
     find_xray
 
@@ -3341,7 +3809,7 @@ action_install() {
         db_add_inbound "${P_REMARK[$i]}" "${P_PORT[$i]}" "${P_PROTO[$i]}" "${P_NET[$i]}" "${P_SEC[$i]}" "${P_SNI[$i]}"
     done
 
-    setup_nginx_base
+    setup_nginx_base || return 1
     install_fake_site
 
     # Защита: готовим файлы до сборки конфигурации nginx, чтобы apply_nginx
@@ -3351,12 +3819,11 @@ action_install() {
         f2b_install || msg_wrn "Fail2ban не настроен." "Fail2ban is not configured."
         [[ $INSTALL_DASH == y ]] && dash_install
     fi
-    save_state
-
     apply_nginx
     [[ -n "$F2B_PATH" ]] && dash_selftest
     tune_system
     restart_xui
+    save_state || return 1
 
     # Ссылки выдаём только после того, как убедились, что по ним действительно отвечают
     local hc_failed=0
@@ -3368,12 +3835,12 @@ action_install() {
                 "Installation finished, but the availability check found problems (see above). To re-run it: menu → Service status."
     fi
     DASH_PASS=""
-}
+)
 
 ###############################################################################
 # [2] ДОБАВИТЬ ПОДКЛЮЧЕНИЕ
 ###############################################################################
-action_add() {
+action_add() (
     require_install || return
     find_xray
 
@@ -3382,20 +3849,21 @@ action_add() {
     collect_one_inbound
 
     local sni="${P_SNI[0]}"
+    begin_change inbound || return 1
     if [[ -n "$sni" ]]; then
-        msg_inf "Выпуск сертификата для ${sni} (nginx остановится на несколько секунд)..." "Issuing a certificate for ${sni} (nginx will stop for a few seconds)..."
+        msg_inf "Выпуск сертификата для ${sni} через HTTP-01..." "Issuing a certificate for ${sni} using HTTP-01..."
         if ! issue_cert "$sni"; then
-            systemctl start nginx 2>/dev/null || true
             msg_wrn "Не удалось выпустить сертификат для ${sni} (проверьте DNS и порт 80). Подключение не добавлено." "Failed to issue a certificate for ${sni} (check DNS and port 80). The connection was not added."
-            return
+            return 1
         fi
     fi
-
+    systemctl stop x-ui || return 1
+    backup_db "$change_dir/db" || return 1
     db_add_inbound "${P_REMARK[0]}" "${P_PORT[0]}" "${P_PROTO[0]}" "${P_NET[0]}" "${P_SEC[0]}" "$sni"
     apply_nginx
     restart_xui
     msg_ok "Готово. Добавьте клиентов в панели: https://${MAIN_DOMAIN}/${PANEL_PATH}/" "Done. Add clients in the panel: https://${MAIN_DOMAIN}/${PANEL_PATH}/"
-}
+)
 
 ###############################################################################
 # УДАЛИТЬ ПОДКЛЮЧЕНИЕ
@@ -3403,7 +3871,7 @@ action_add() {
 # Сначала удаление идёт через штатный API панели: она сама чистит все связанные таблицы
 # и конфигурацию Xray, как бы ни была устроена база в её версии. Прямое удаление из базы —
 # запасной путь на случай, если API недоступен.
-action_delete() {
+action_delete() (
     require_install || return
 
     local total id row remark port proto listen clients=0 bak old_sni
@@ -3420,7 +3888,7 @@ action_delete() {
     remark=$(jq -r '.remark' <<<"$row"); port=$(jq -r '.port' <<<"$row")
     proto=$(jq -r '.protocol' <<<"$row"); listen=$(jq -r '.listen' <<<"$row")
     # Домен подключения: после удаления он может остаться ничьим — тогда предложим убрать и его
-    old_sni=$(jq -r '(.stream_settings | fromjson? // {}) | .realitySettings.serverNames[0] // .tlsSettings.serverName // empty' <<<"$row" 2>/dev/null)
+    old_sni=$(jq -er '.stream_settings' <<< "$row") || return 1
 
     # Сколько клиентов привязано: в новых версиях панели — отдельная таблица, в старых — список в настройках
     if has_table client_inbounds; then
@@ -3438,16 +3906,23 @@ action_delete() {
     confirm_danger "Подключение «${remark}» будет удалено без возможности восстановления; у его клиентов этот сервер пропадёт." \
                    "Connection «${remark}» will be deleted permanently; this server will disappear for its clients." || return
 
-    bak="/root/x-ui.db.bak.$(date +%s)"
-    cp -a "$XUIDB" "$bak" && msg_inf "Копия базы на случай ошибки: ${bak}" "Database copy in case of a mistake: ${bak}"
+    begin_change inbound || return 1
 
+    # Панель использует отдельное соединение SQLite. Связанные строки
+    # удаляются в транзакции DELETE панели и при прямом SQL-удалении.
+    local cleanup="" trigger="xpro_delete_${id}_${BASHPID}"
+    has_table hosts && cleanup+="DELETE FROM hosts WHERE inbound_id=OLD.id;"
+    has_table inbound_fallbacks && cleanup+="DELETE FROM inbound_fallbacks WHERE master_id=OLD.id OR child_id=OLD.id;"
+    if [[ -n "$cleanup" ]]; then
+        db_tx "CREATE TRIGGER $trigger BEFORE DELETE ON inbounds WHEN OLD.id=$id BEGIN $cleanup END;" || return 1
+    fi
     if api_call POST "inbounds/del/${id}" && api_ok; then
         msg_ok "Панель удалила подключение #${id}." "The panel deleted connection #${id}."
     else
         msg_wrn "API панели недоступен — удаляю подключение напрямую из базы." \
                 "The panel API is unavailable — deleting the connection directly from the database."
-        systemctl stop x-ui 2>/dev/null      # иначе работающая панель может записать свои данные поверх
-        local sql="BEGIN;"
+        systemctl stop x-ui || return 1
+        local sql=""
         if has_table client_inbounds; then
             # Новая схема: клиент может быть привязан к нескольким подключениям. Убираем привязку,
             # а статистику трафика — только у тех, кто после этого не остался ни на одном подключении.
@@ -3457,39 +3932,24 @@ action_delete() {
         else
             sql+="DELETE FROM client_traffics WHERE inbound_id=${id};"
         fi
-        has_table inbound_fallbacks && sql+="DELETE FROM inbound_fallbacks WHERE master_id=${id} OR child_id=${id};"
-        sql+="DELETE FROM inbounds WHERE id=${id}; COMMIT;"
-        if ! sqlite3 "$XUIDB" "$sql"; then
-            cp -af "$bak" "$XUIDB"
-            systemctl start x-ui 2>/dev/null
-            msg_wrn "Не удалось удалить подключение — база возвращена в прежнее состояние." \
-                    "Failed to delete the connection — the database was restored."
-            return
+        sql+="DELETE FROM inbounds WHERE id=${id};"
+        if ! db_tx "$sql"; then
+            msg_wrn "Транзакция удаления прервана." "Deletion transaction failed."
+            return 1
         fi
         msg_ok "Подключение #${id} удалено из базы." "Connection #${id} was deleted from the database."
     fi
 
-    # Внешний адрес подключения (таблица есть не во всех версиях панели)
-    has_table hosts && sqlite3 "$XUIDB" "DELETE FROM hosts WHERE inbound_id=${id};" 2>/dev/null
-
+    db_tx "DROP TRIGGER IF EXISTS $trigger;" || return 1
     apply_nginx
     restart_xui
     msg_ok "Готово: «${remark}» удалено, Nginx пересобран, 3x-ui перезапущена." \
            "Done: «${remark}» deleted, Nginx rebuilt, 3x-ui restarted."
     say "  Клиенты увидят изменение после обновления подписки." "  Clients see the change after the subscription refreshes."
 
-    # Домен удалённого подключения больше никем не используется — предлагаем убрать его сертификат
-    if [[ -n "$old_sni" ]] && [[ -z "$(domain_role "$old_sni")" ]] && [[ -d "/etc/letsencrypt/live/${old_sni}" ]]; then
-        echo
-        if confirml "Домен ${old_sni} больше не используется. Удалить его сертификат и сайт-заглушку?" \
-                    "Domain ${old_sni} is no longer used. Delete its certificate and decoy site?" y; then
-            domain_delete "$old_sni"
-        else
-            say "  Оставлен. Убрать его позже: Настройки сервера → Домены и сертификаты." \
-                "  Kept. To remove it later: Server settings → Domains and certificates."
-        fi
-    fi
-}
+    offer_old_sites "$old_sni"
+    return 0
+)
 
 ###############################################################################
 # ДОМЕНЫ И СЕРТИФИКАТЫ
@@ -3504,28 +3964,46 @@ cert_domains() {
 }
 
 # domain_role ДОМЕН → для чего домен используется (пусто — ни для чего)
+offer_old_sites() {
+    local stream="$1" names d role
+    local domains=()
+    names=$(jq -r '[.realitySettings.serverNames[]?, .tlsSettings.serverName // empty] | unique[]' <<< "$stream") || return 1
+    mapfile -t domains <<< "$names"
+    for d in "${domains[@]}"; do
+        [[ -n "$d" ]] || continue
+        role=$(domain_role "$d") || return 1
+        [[ -z "$role" ]] || continue
+        if confirml "Удалить сертификат и сайт $d?" "Delete certificate and site for $d?" n; then
+            domain_delete "$d" || return 1
+        fi
+    done
+}
+
 domain_role() {
-    local d="$1" r
+    local d="${1,,}" r
     if [[ "$d" == "${MAIN_DOMAIN:-}" ]]; then L "основной домен: панель, подписка, дашборд" "main domain: panel, subscription, dashboard"; return; fi
     if [[ "$d" == "${REALITY_DOMAIN:-}" ]]; then L "резервный домен (Reality)" "reserve domain (Reality)"; return; fi
     [[ -f "$XUIDB" ]] || return 0
-    r=$(all_inbounds_json | jq -r --arg d "$d" '.[] | ((.stream_settings | fromjson?) // {}) as $s
-        | select(($s.realitySettings.serverNames[0] // $s.tlsSettings.serverName // "") == $d)
-        | (.remark | explode | map(if . >= 127462 and . <= 127487 then . - 127397 else . end) | implode)' 2>/dev/null | head -1)
-    [[ -n "$r" ]] && echo "$(L "подключение" "connection") ${r}"
+    r=$(all_inbounds_json | jq -r --arg d "$d" '[.[] | (.stream_settings | fromjson) as $s
+        | select(any(($s.realitySettings.serverNames // [])[]; ascii_downcase == ($d|ascii_downcase)) or (($s.tlsSettings.serverName // "")|ascii_downcase) == ($d|ascii_downcase))
+        | .id] | first // empty') || { L "ошибка чтения базы" "database read error"; return 1; }
+    [[ -z "$r" ]] || printf '%s #%s' "$(L "подключение" "connection")" "$r"
     return 0
 }
 
 # domain_delete ДОМЕН — сертификат, настройки его продления и папка сайта-заглушки
 domain_delete() {
     local d="$1"
+    site_dir "$d" >/dev/null || { msg_wrn "Недопустимый домен." "Invalid domain."; return 1; }
+    local role
+    role=$(domain_role "$d") && [[ -z "$role" ]] || return 1
     if certbot delete --cert-name "$d" --non-interactive >/dev/null 2>&1; then
         msg_ok "Сертификат ${d} удалён." "Certificate ${d} deleted."
     else
         rm -rf "/etc/letsencrypt/live/${d}" "/etc/letsencrypt/archive/${d}" "/etc/letsencrypt/renewal/${d}.conf"
         msg_ok "Сертификат ${d} удалён вручную." "Certificate ${d} deleted manually."
     fi
-    prune_sites        # убирает папку сайта и запись домена, которого больше нет на сервере
+    remove_domain_site "$d"
 }
 
 # domain_dns ДОМЕН → «ok», «нет» или IP, на который домен указывает вместо этого сервера
@@ -3552,14 +4030,14 @@ action_domains() {
             end=$(date -d "$end" '+%d.%m.%Y' 2>/dev/null || echo "?")
             dns=$(domain_dns "$d")
             case "$dns" in
-                ok)   dns="\e[1;32mDNS ok\e[0m" ;;
-                none) dns="\e[1;31m$(L "DNS: не резолвится" "DNS: does not resolve")\e[0m" ;;
-                *)    dns="\e[1;33mDNS → ${dns}\e[0m" ;;
+                ok)   dns="${ESC}[1;32mDNS ok${ESC}[0m" ;;
+                none) dns="${ESC}[1;31m$(L "DNS: не резолвится" "DNS: does not resolve")${ESC}[0m" ;;
+                *)    dns="${ESC}[1;33mDNS → ${dns}${ESC}[0m" ;;
             esac
             if [[ -n "$role" ]]; then
                 info="${role}"
             else
-                info="\e[1;33m$(L "не используется" "not used")\e[0m"
+                info="${ESC}[1;33m$(L "не используется" "not used")${ESC}[0m"
                 unused+=("$d")
             fi
             say "  [${i}] $(padr "$d" 34)${info}" "  [${i}] $(padr "$d" 34)${info}"
@@ -3584,7 +4062,8 @@ action_domains() {
                 confirm_danger "Будут удалены сертификаты: ${unused[*]}" "Certificates to be deleted: ${unused[*]}" || continue
                 for d in "${unused[@]}"; do domain_delete "$d"; done ;;
             *)
-                if [[ ! "$c" =~ ^[0-9]+$ ]] || (( c < 1 || c > ${#doms[@]} )); then
+                c=$(decimal_input "$c")
+                if [[ ! "$c" =~ ^[0-9]{1,9}$ ]] || (( c < 1 || c > ${#doms[@]} )); then
                     msg_wrn "Нет пункта «${c}». Введите номер из списка." "There is no item «${c}». Enter a number from the list."; continue
                 fi
                 d="${doms[$((c - 1))]}"
@@ -3604,7 +4083,7 @@ action_domains() {
 ###############################################################################
 # [3] ИЗМЕНИТЬ ПОДКЛЮЧЕНИЕ (протокол / транспорт)
 ###############################################################################
-action_modify() {
+action_modify() (
     require_install || return
     find_xray
 
@@ -3635,17 +4114,17 @@ action_modify() {
     old_sec=$(jq -r '.security // "none"' <<<"$old_stream" 2>/dev/null)
     settings=$(settings_with_fallbacks "$settings" "$V_SEC" "$old_sec")
 
+    begin_change inbound || return 1
     if needs_sni "$V_SEC"; then
         if [[ -n "$old_sni" ]]; then
             sni="$old_sni"                      # домен (и ключи Reality, если они были) остаются прежними
         else
             ask_sni sni
             old_reality=""
-            msg_inf "Выпуск сертификата для ${sni} (nginx остановится на несколько секунд)..." "Issuing a certificate for ${sni} (nginx will stop for a few seconds)..."
+            msg_inf "Выпуск сертификата для ${sni} через HTTP-01..." "Issuing a certificate for ${sni} using HTTP-01..."
             if ! issue_cert "$sni"; then
-                systemctl start nginx 2>/dev/null || true
                 msg_wrn "Не удалось выпустить сертификат для ${sni}. Подключение не изменено." "Failed to issue a certificate for ${sni}. The connection was not changed."
-                return
+                return 1
             fi
         fi
     else
@@ -3653,20 +4132,28 @@ action_modify() {
     fi
 
     build_stream "$V_NET" "$V_SEC" "$sni" "$old_reality"
+    STREAM_JSON=$(jq -ce --argjson old "$old_stream" '
+        if .network != $old.network then .
+        elif .network == "ws" then .wsSettings.path = $old.wsSettings.path
+        elif .network == "xhttp" then .xhttpSettings.path = $old.xhttpSettings.path
+        elif .network == "grpc" then .grpcSettings.serviceName = $old.grpcSettings.serviceName
+        else . end' <<< "$STREAM_JSON") || return 1
     add_external_proxy "$V_SEC" "$sni"
-
-    sqlite3 "$XUIDB" "UPDATE inbounds SET protocol='${V_PROTO}', settings='$(sq "$settings")',
-        stream_settings='$(sq "$STREAM_JSON")' WHERE id=${id};" || die "Ошибка обновления подключения #${id}" "Failed to update connection #${id}"
-    if [[ "$V_PROTO" != "$old_proto" ]]; then
-        sqlite3 "$XUIDB" "DELETE FROM client_traffics WHERE inbound_id=${id};" 2>/dev/null || true
-    fi
-    set_host "$id" "$V_SEC" "$sni" "$V_NET"
-    set_fallback_rows "$id" "$V_SEC" "$old_sec"
+    systemctl stop x-ui || return 1
+    backup_db "$change_dir/db" || return 1
+    validate_candidate "$id" || return 1
+    local hosts fallbacks traffic=""
+    hosts=$(set_host "$id" "$V_SEC" "$sni" "$V_NET") || return 1
+    fallbacks=$(set_fallback_rows "$id" "$V_SEC" "$old_sec") || return 1
+    [[ "$V_PROTO" == "$old_proto" ]] || traffic="DELETE FROM client_traffics WHERE inbound_id=$id;"
+    db_tx "UPDATE inbounds SET protocol='$V_PROTO', settings='$(sq "$settings")',
+        stream_settings='$(sq "$STREAM_JSON")' WHERE id=$id; $traffic $hosts $fallbacks" || return 1
 
     apply_nginx
     restart_xui
+    offer_old_sites "$old_stream" || return 1
     msg_ok "Подключение #${id} изменено: ${V_PROTO}, ${V_NET}, ${V_SEC}. Клиентам нужно обновить подписку." "Connection #${id} changed: ${V_PROTO}, ${V_NET}, ${V_SEC}. Clients need to refresh the subscription."
-}
+)
 
 ###############################################################################
 # [4] ПОЛНОЕ УДАЛЕНИЕ
@@ -3696,6 +4183,7 @@ action_uninstall() {
     [[ -f "$DOT_CONF" ]] && dot_disable
 
     rm -rf "$STATE_DIR"
+    rm -f /usr/local/libexec/xpro-acme /etc/letsencrypt/renewal-hooks/deploy/xpro-reload-nginx
     rm -f /etc/letsencrypt/renewal-hooks/pre/stop-nginx.sh \
           /etc/letsencrypt/renewal-hooks/post/start-nginx.sh \
           /etc/sysctl.d/99-xpro.conf "$SUMMARY_FILE"
@@ -3727,7 +4215,7 @@ action_uninstall() {
 # ГЛАВНОЕ МЕНЮ
 ###############################################################################
 # ─── Заголовок раздела ───────────────────────────────────────────────────────
-section() { echo; echo -e "\e[1;32m── $(L "$@") ──\e[0m"; }
+section() { echo; printf '%s\n' "${ESC}[1;32m── $(L "$@") ──${ESC}[0m"; }
 
 # ─── [1] Показать доступы ────────────────────────────────────────────────────
 # Всё читается из базы панели в момент вызова, поэтому видны и подключения,
@@ -3750,8 +4238,8 @@ list_clients() {
     while IFS=$'\x1f' read -r email sub en; do
         [[ -n "$email" ]] || continue
         n=$((n + 1))
-        if [[ "$en" == 0 ]]; then mark="\e[1;31m●\e[0m"; else mark="\e[1;32m●\e[0m"; fi
-        echo -e "  ${mark} \e[1m${email}\e[0m"
+        if [[ "$en" == 0 ]]; then mark="${ESC}[1;31m●${ESC}[0m"; else mark="${ESC}[1;32m●${ESC}[0m"; fi
+        printf '%s\n' "  ${mark} ${ESC}[1m${email}${ESC}[0m"
         [[ -n "$sub" ]] && echo "      https://${MAIN_DOMAIN}/${SUB_PATH}/${sub}"
     done < <(clients_rows)
     if (( n == 0 )); then
@@ -3767,10 +4255,10 @@ action_access() {
     load_state 2>/dev/null || { msg_wrn "Установка не найдена." "Installation not found."; return; }
 
     section "Ссылки" "Links"
-    say "  Панель 3x-ui:      \e[1;34mhttps://${MAIN_DOMAIN}/${PANEL_PATH}/\e[0m" \
-        "  3x-ui panel:       \e[1;34mhttps://${MAIN_DOMAIN}/${PANEL_PATH}/\e[0m"
-    [[ -n "$F2B_PATH" ]] && say "  Дашборд Fail2ban:  \e[1;34mhttps://${MAIN_DOMAIN}/${F2B_PATH}/\e[0m" \
-                                "  Fail2ban dashboard: \e[1;34mhttps://${MAIN_DOMAIN}/${F2B_PATH}/\e[0m"
+    say "  Панель 3x-ui:      ${ESC}[1;34mhttps://${MAIN_DOMAIN}/${PANEL_PATH}/${ESC}[0m" \
+        "  3x-ui panel:       ${ESC}[1;34mhttps://${MAIN_DOMAIN}/${PANEL_PATH}/${ESC}[0m"
+    [[ -n "$F2B_PATH" ]] && say "  Дашборд Fail2ban:  ${ESC}[1;34mhttps://${MAIN_DOMAIN}/${F2B_PATH}/${ESC}[0m" \
+                                "  Fail2ban dashboard: ${ESC}[1;34mhttps://${MAIN_DOMAIN}/${F2B_PATH}/${ESC}[0m"
     say "  Подписка клиента:  https://${MAIN_DOMAIN}/${SUB_PATH}/<id клиента>" \
         "  Client subscription: https://${MAIN_DOMAIN}/${SUB_PATH}/<client id>"
 
@@ -3872,11 +4360,15 @@ user_add() {
     done
     while true; do
         askl days "Срок действия в днях (0 — бессрочно)" "Validity in days (0 — unlimited)" "0"
-        [[ "$days" =~ ^[0-9]+$ ]] && break
+        days=$(decimal_input "$days")
+        [[ "$days" =~ ^[0-9]{1,7}$ ]] && break
+        msg_wrn "Число вне диапазона (до 7 цифр)." "Value out of range (up to 7 digits)."
     done
     while true; do
         askl gb "Лимит трафика в ГБ (0 — без лимита)" "Traffic limit in GB (0 — unlimited)" "0"
-        [[ "$gb" =~ ^[0-9]+$ ]] && break
+        gb=$(decimal_input "$gb")
+        [[ "$gb" =~ ^[0-9]{1,9}$ ]] && break
+        msg_wrn "Число вне диапазона (до 9 цифр)." "Value out of range (up to 9 digits)."
     done
     (( days > 0 )) && exp=$(( ( $(date +%s) + days * 86400 ) * 1000 ))
     (( gb > 0 ))   && total=$(( gb * 1073741824 ))
@@ -3891,8 +4383,8 @@ user_add() {
     msg_inf "Добавляю клиента..." "Adding the client..."
     if api_call POST "clients/add" "$payload" && api_ok; then
         msg_ok "Клиент ${email} добавлен." "Client ${email} added."
-        say "  Ссылка-подписка: \e[1;34mhttps://${MAIN_DOMAIN}/${SUB_PATH}/${sub}\e[0m" \
-            "  Subscription link: \e[1;34mhttps://${MAIN_DOMAIN}/${SUB_PATH}/${sub}\e[0m"
+        say "  Ссылка-подписка: ${ESC}[1;34mhttps://${MAIN_DOMAIN}/${SUB_PATH}/${sub}${ESC}[0m" \
+            "  Subscription link: ${ESC}[1;34mhttps://${MAIN_DOMAIN}/${SUB_PATH}/${sub}${ESC}[0m"
         say "  Для VLESS TCP+Reality при желании включите flow xtls-rprx-vision в панели." \
             "  For VLESS TCP+Reality you may enable flow xtls-rprx-vision in the panel."
     else
@@ -3904,7 +4396,7 @@ user_del() {
     local email
     askl email "Имя клиента для удаления" "Name of the client to remove"
     [[ "$email" =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || { msg_wrn "Некорректное имя." "Invalid name."; return; }
-    if ! clients_rows | cut -d$'\x1f' -f1 | grep -xF "$email" >/dev/null; then
+    if ! clients_rows | cut -d$'\x1f' -f1 | grep -Fx -- "$email" >/dev/null; then
         msg_wrn "Клиента ${email} нет в базе." "Client ${email} is not in the database."; return
     fi
     confirml "Удалить клиента ${email}? Его ссылка-подписка перестанет работать." \
@@ -3940,6 +4432,46 @@ action_users() {
 # ─── [3] Настройки сервера ───────────────────────────────────────────────────
 # Смена секретных путей. Внутренние порты не меняются: они слушают только 127.0.0.1
 # и снаружи не видны, поэтому менять их незачем.
+rotate_paths() (
+    local which="$1" routes old_panel="$PANEL_PATH" old_dash="$F2B_PATH" old_sub="$SUB_PATH" old_json="$JSON_PATH"
+    case "$which" in
+        1) PANEL_PATH=$(gen_random_string 14);;
+        2) F2B_PATH=$(gen_random_string 12);;
+        3) SUB_PATH=$(gen_random_string 12); JSON_PATH=$(gen_random_string 12);;
+    esac
+    routes=$(inbound_routes) && validate_route_paths "$routes" || return 1
+    begin_change inbound || return 1
+    case "$which" in
+        1) "$XUI_DIR/x-ui" setting -webBasePath "$PANEL_PATH" || return 1
+           rm -f "$API_TOKEN_FILE" || return 1 ;;
+        3) set_setting subPath "/$SUB_PATH/" subURI "https://$MAIN_DOMAIN/$SUB_PATH/" \
+                       subJsonPath "/$JSON_PATH/" subJsonURI "https://$MAIN_DOMAIN/$JSON_PATH/" ;;
+    esac
+    apply_nginx
+    [[ "$which" == 2 ]] || restart_xui
+    save_state || return 1
+    local tmp
+    tmp=$(mktemp "${SUMMARY_FILE}.XXXXXXXX") || return 1
+    python3 - "$SUMMARY_FILE" "$tmp" "$MAIN_DOMAIN" "$old_panel" "$PANEL_PATH" "$old_dash" "$F2B_PATH" \
+        "$old_sub" "$SUB_PATH" "$old_json" "$JSON_PATH" <<'PY' || return 1
+from pathlib import Path
+import sys
+src, dst = map(Path, sys.argv[1:3])
+base = 'https://' + sys.argv[3] + '/'
+text = src.read_text() if src.exists() else ''
+for old, new in zip(sys.argv[4::2], sys.argv[5::2]):
+    if new:
+        url = base + new + '/'
+        if old:
+            text = text.replace(base + old + '/', url)
+        if url not in text:
+            text += '\n' + url + '\n'
+dst.write_text(text)
+PY
+    mv -fT "$tmp" "$SUMMARY_FILE" || return 1
+    msg_ok "Адреса обновлены: $SUMMARY_FILE" "Updated URLs: $SUMMARY_FILE"
+)
+
 action_paths() {
     local c new
     while true; do
@@ -3948,31 +4480,21 @@ action_paths() {
         [[ -n "$F2B_PATH" ]] && say "  Дашборд:  /${F2B_PATH}/" "  Dashboard:    /${F2B_PATH}/"
         say "  Подписка: /${SUB_PATH}/" "  Subscription: /${SUB_PATH}/"
         echo
+        say "  JSON:       /${JSON_PATH}/" "  JSON:         /${JSON_PATH}/"
         say "  [1] Сменить путь панели" "  [1] Change the panel path"
         say "  [2] Сменить путь дашборда" "  [2] Change the dashboard path"
         say "  [3] Сменить путь подписки (ссылки ВСЕХ клиентов изменятся)" \
             "  [3] Change the subscription path (links of ALL clients will change)"
         say "  [0] Назад" "  [0] Back"
-        read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c
+        read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || input_closed
         case "$c" in
-            1)  new=$(gen_random_string 14)
-                if "$XUI_DIR/x-ui" setting -webBasePath "$new" >/dev/null 2>&1; then
-                    PANEL_PATH="$new"; save_state; rm -f "$API_TOKEN_FILE"
-                    apply_nginx; restart_xui
-                    msg_ok "Новый адрес панели: https://${MAIN_DOMAIN}/${PANEL_PATH}/" "New panel address: https://${MAIN_DOMAIN}/${PANEL_PATH}/"
-                else
-                    msg_wrn "Панель не приняла новый путь." "The panel rejected the new path."
-                fi ;;
-            2)  if [[ -z "$F2B_PATH" ]]; then msg_wrn "Дашборд не установлен." "The dashboard is not installed."; continue; fi
-                F2B_PATH=$(gen_random_string 12); save_state; apply_nginx
-                msg_ok "Новый адрес дашборда: https://${MAIN_DOMAIN}/${F2B_PATH}/" "New dashboard address: https://${MAIN_DOMAIN}/${F2B_PATH}/" ;;
-            3)  msg_wrn "Старые ссылки-подписки перестанут работать у всех клиентов." "The old subscription links will stop working for all clients."
-                confirml "Точно сменить путь подписки?" "Really change the subscription path?" n || continue
-                SUB_PATH=$(gen_random_string 12)
-                set_setting subPath "/${SUB_PATH}/"
-                set_setting subURI  "https://${MAIN_DOMAIN}/${SUB_PATH}/"
-                save_state; apply_nginx; restart_xui
-                msg_ok "Новая основа ссылок: https://${MAIN_DOMAIN}/${SUB_PATH}/<id клиента>" "New link base: https://${MAIN_DOMAIN}/${SUB_PATH}/<client id>" ;;
+            1|2|3)
+                if [[ $c == 2 && -z "$F2B_PATH" ]]; then msg_wrn "Дашборд не установлен." "Dashboard not installed."; continue; fi
+                if [[ $c == 3 ]]; then
+                    confirml "Сменить обе ссылки подписки у всех клиентов?" "Rotate both subscription URLs for all clients?" n || continue
+                fi
+                rotate_paths "$c" && load_state || return 1
+                ;;
             0)  return ;;
             *)  msg_wrn "Нет такого пункта." "No such item." ;;
         esac
@@ -4061,126 +4583,15 @@ EOF
     fi
 }
 
-# ─── UDP-трафик клиентов ─────────────────────────────────────────────────────
-# Клиенты отправляют через VPN не только TCP, но и UDP (QUIC у YouTube и Google, звонки, игры).
-# Xray выпускает его в интернет с сервера, поэтому в `ss -ulpn` видны его UDP-сокеты на случайных
-# портах. Это исходящие соединения, снаружи к ним не подключиться. Правило маршрутизации в
-# шаблоне Xray (настройка панели xrayTemplateConfig) может запретить часть или весь такой трафик.
-UDP_PORTS_QUIC="443"
-UDP_PORTS_ALL="1-52,54-65535"        # весь UDP, кроме DNS (53): иначе у части клиентов не откроются сайты
-
-# Шаблон конфигурации Xray. Если его ни разу не сохраняли в панели, она берёт встроенный —
-# восстанавливаем его из рабочего конфига Xray, оставив из входящих только служебный api.
-xray_template_get() {
-    local t
-    t=$(sqlite3 "$XUIDB" "SELECT value FROM settings WHERE key='xrayTemplateConfig' LIMIT 1;" 2>/dev/null)
-    if ! jq -e '.routing and .outbounds' <<<"$t" >/dev/null 2>&1; then
-        t=$(jq -c '.inbounds = [(.inbounds // [])[] | select(.tag == "api")]' "$XUI_DIR/bin/config.json" 2>/dev/null)
-    fi
-    jq -e '.routing and .outbounds' <<<"$t" >/dev/null 2>&1 || return 1
-    printf '%s' "$t"
-}
-
-udp_mode() {              # → off | quic | all
-    local t
-    t=$(xray_template_get) || { echo off; return; }
-    jq -r --arg q "$UDP_PORTS_QUIC" --arg a "$UDP_PORTS_ALL" '
-        [.routing.rules[]? | select(.network == "udp" and .outboundTag == "blocked") | .port]
-        | if any(.[]; . == $a) then "all" elif any(.[]; . == $q) then "quic" else "off" end' <<<"$t"
-}
-
-udp_set() {               # off | quic | all
-    local mode="$1" t new ports="" backup="${STATE_DIR}/x-ui.db.before-udp" i
-    t=$(xray_template_get) || {
-        msg_wrn "Не удалось прочитать конфигурацию Xray — ничего не изменено." "Could not read the Xray configuration — nothing was changed."
-        return 1; }
-    case "$mode" in quic) ports="$UDP_PORTS_QUIC" ;; all) ports="$UDP_PORTS_ALL" ;; esac
-
-    # Убираем прежнее правило xpro и, если нужно, ставим новое сразу после служебного правила api
-    new=$(jq --arg p "$ports" --arg q "$UDP_PORTS_QUIC" --arg a "$UDP_PORTS_ALL" '
-        def isapi: ((.inboundTag // []) | if type == "array" then any(.[]; . == "api") else . == "api" end);
-        def ours: (.network == "udp" and .outboundTag == "blocked" and (.port == $q or .port == $a));
-        .outbounds = (if any(.outbounds[]?; .tag == "blocked") then .outbounds
-                      else .outbounds + [{tag:"blocked", protocol:"blackhole", settings:{}}] end)
-        | ([.routing.rules[]? | select(ours | not)]) as $rs
-        | .routing.rules = (if $p == "" then $rs
-              else [$rs[] | select(isapi)] + [{type:"field", network:"udp", port:$p, outboundTag:"blocked"}]
-                   + [$rs[] | select(isapi | not)] end)' <<<"$t") \
-        && jq -e '.routing.rules' <<<"$new" >/dev/null 2>&1 || {
-        msg_wrn "Не удалось собрать новую конфигурацию Xray — ничего не изменено." "Could not build the new Xray configuration — nothing was changed."
-        return 1; }
-
-    mkdir -p "$STATE_DIR"
-    cp -f "$XUIDB" "$backup"
-    if [[ -n "$(sqlite3 "$XUIDB" "SELECT 1 FROM settings WHERE key='xrayTemplateConfig' LIMIT 1;")" ]]; then
-        sqlite3 "$XUIDB" "UPDATE settings SET value='$(sq "$new")' WHERE key='xrayTemplateConfig';"
-    else
-        sqlite3 "$XUIDB" "INSERT INTO settings (key, value) VALUES ('xrayTemplateConfig', '$(sq "$new")');"
-    fi || { msg_wrn "Не удалось записать настройку в базу панели." "Could not write the setting to the panel database."; return 1; }
-    restart_xui
-
-    # Панель запущена, но Xray мог не принять конфигурацию — тогда возвращаем как было
-    for i in $(seq 1 10); do pgrep -f 'bin/xray-linux' >/dev/null && break; sleep 1; done
-    if ! pgrep -f 'bin/xray-linux' >/dev/null; then
-        cp -f "$backup" "$XUIDB"
-        restart_xui
-        msg_wrn "Xray не запустился с новым правилом — прежняя настройка возвращена." \
-                "Xray did not start with the new rule — the previous setting is restored."
-        return 1
-    fi
-    return 0
-}
-
-action_udp() {
-    local c cur
-    section "UDP-трафик клиентов" "Client UDP traffic"
-    cur=$(udp_mode)
-    case "$cur" in
-        off)  say "  Сейчас: \e[1;33mразрешён весь UDP\e[0m (как в 3x-ui по умолчанию)" "  Now: \e[1;33mall UDP allowed\e[0m (the 3x-ui default)" ;;
-        quic) say "  Сейчас: \e[1;32mзаблокирован QUIC\e[0m (UDP на порт 443)" "  Now: \e[1;32mQUIC blocked\e[0m (UDP to port 443)" ;;
-        all)  say "  Сейчас: \e[1;32mзаблокирован весь UDP, кроме DNS\e[0m" "  Now: \e[1;32mall UDP blocked except DNS\e[0m" ;;
-    esac
-    say "  Речь об исходящем трафике пользователей VPN: снаружи к серверу по UDP всё равно не подключиться." \
-        "  This is outgoing traffic of VPN users: nobody can connect to the server over UDP from outside anyway."
-    echo
-    say "  [1] Разрешить весь UDP" "  [1] Allow all UDP"
-    say "  [2] Блокировать QUIC — UDP на порт 443 (рекомендуется: сайты сами перейдут на TCP)" \
-        "  [2] Block QUIC — UDP to port 443 (recommended: sites switch to TCP by themselves)"
-    say "  [3] Блокировать весь UDP, кроме DNS (перестанут работать звонки и онлайн-игры)" \
-        "  [3] Block all UDP except DNS (calls and online games will stop working)"
-    say "  [0] Назад" "  [0] Back"
-    read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || return
-    local want=""
-    case "${c//[[:space:]]/}" in
-        1) want=off ;; 2) want=quic ;;
-        3) msg_wrn "Звонки в Telegram, WhatsApp и Discord, онлайн-игры и часть приложений через VPN работать не будут." \
-                   "Calls in Telegram, WhatsApp and Discord, online games and some apps will not work through the VPN."
-           confirml "Всё равно заблокировать весь UDP?" "Block all UDP anyway?" n || return
-           want=all ;;
-        *) return ;;
-    esac
-    [[ "$want" == "$cur" ]] && { msg_inf "Уже так и настроено." "It is already set this way."; return; }
-    msg_inf "Xray перезапустится, у пользователей на пару секунд прервётся соединение." \
-            "Xray will restart, users will lose the connection for a couple of seconds."
-    udp_set "$want" || return
-    case "$want" in
-        off)  msg_ok "Весь UDP разрешён." "All UDP is allowed." ;;
-        quic) msg_ok "QUIC заблокирован. YouTube и сайты Google перейдут на TCP сами." "QUIC is blocked. YouTube and Google sites will switch to TCP by themselves." ;;
-        all)  msg_ok "Весь UDP, кроме DNS, заблокирован." "All UDP except DNS is blocked." ;;
-    esac
-    say "  Правило видно в панели: Настройки Xray → Маршрутизация. Резервная копия базы: ${STATE_DIR}/x-ui.db.before-udp" \
-        "  The rule is visible in the panel: Xray settings → Routing. Database backup: ${STATE_DIR}/x-ui.db.before-udp"
-}
-
 action_dot() {
     local c
     section "Шифрованный DNS (DNS over TLS)" "Encrypted DNS (DNS over TLS)"
     if dot_enabled; then
-        say "  Сейчас: \e[1;32mвключён\e[0m ($(sed -n 's/^DNS=//p' "$DOT_CONF"))" \
-            "  Now: \e[1;32mon\e[0m ($(sed -n 's/^DNS=//p' "$DOT_CONF"))"
+        say "  Сейчас: ${ESC}[1;32mвключён${ESC}[0m ($(sed -n 's/^DNS=//p' "$DOT_CONF"))" \
+            "  Now: ${ESC}[1;32mon${ESC}[0m ($(sed -n 's/^DNS=//p' "$DOT_CONF"))"
     else
-        say "  Сейчас: \e[1;33mвыключен\e[0m — DNS-запросы сервера видны хостингу" \
-            "  Now: \e[1;33moff\e[0m — the server's DNS lookups are visible to the hosting provider"
+        say "  Сейчас: ${ESC}[1;33mвыключен${ESC}[0m — DNS-запросы сервера видны хостингу" \
+            "  Now: ${ESC}[1;33moff${ESC}[0m — the server's DNS lookups are visible to the hosting provider"
     fi
     say "  Это мера приватности, а не защита от взлома: на панель и подключения она не влияет." \
         "  This is a privacy measure, not attack protection: the panel and connections are not affected."
@@ -4271,15 +4682,14 @@ action_settings() {
         say "  [10] Fail2ban и дашборд" "  [10] Fail2ban and the dashboard"
         say "  [11] GeoIP и whitelist" "  [11] GeoIP and whitelist"
         say "  [12] Шифрованный DNS (DNS over TLS)" "  [12] Encrypted DNS (DNS over TLS)"
-        [[ $INSTALLED == y ]] && say "  [13] UDP-трафик клиентов (QUIC)" "  [13] Client UDP traffic (QUIC)"
-        say "  [14] Язык / Language"
+        say "  [13] Язык / Language"
         say "  ── Опасная зона ──" "  ── Danger zone ──"
-        [[ $INSTALLED == y ]] && say "  \e[1;31m[15]\e[0m Переустановить 3x-ui с нуля (база будет удалена)" "  \e[1;31m[15]\e[0m Reinstall 3x-ui from scratch (the database will be deleted)"
-        say "  \e[1;31m[16]\e[0m Полное удаление всего" "  \e[1;31m[16]\e[0m Full removal of everything"
+        [[ $INSTALLED == y ]] && say "  ${ESC}[1;31m[14]${ESC}[0m Переустановить 3x-ui с нуля (база будет удалена)" "  ${ESC}[1;31m[14]${ESC}[0m Reinstall 3x-ui from scratch (the database will be deleted)"
+        say "  ${ESC}[1;31m[15]${ESC}[0m Полное удаление всего" "  ${ESC}[1;31m[15]${ESC}[0m Full removal of everything"
         say "  [0] Назад" "  [0] Back"
         read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || return
         c="${c//[[:space:]]/}"
-        if [[ $INSTALLED == n && "$c" =~ ^([1-9]|13|15)$ ]]; then
+        if [[ $INSTALLED == n && "$c" =~ ^([1-9]|14)$ ]]; then
             msg_wrn "Сначала установите 3x-ui (пункт [1] главного меню)." "Install 3x-ui first (item [1] of the main menu)."
             continue
         fi
@@ -4296,10 +4706,9 @@ action_settings() {
             10) action_f2b ;;
             11) action_geoip ;;
             12) action_dot; pause ;;
-            13) action_udp; pause ;;
-            14) choose_lang ;;
-            15) action_install; pause; return ;;
-            16) action_uninstall; pause; return ;;
+            13) choose_lang ;;
+            14) action_install; pause; return ;;
+            15) action_uninstall; pause; return ;;
             0)  return ;;
             "") ;;                                  # пустой Enter — просто показать меню снова
             *)  msg_wrn "Нет пункта «${c}». Введите номер из списка." "There is no item «${c}». Enter a number from the list." ;;
@@ -4312,13 +4721,13 @@ svc_line() {      # ИМЯ_СЛУЖБЫ ПОДПИСЬ
     local st
     # Без конвейера с grep -q: при включённом pipefail он обрывал systemctl и давал ложное «не установлена»
     if [[ -z "$(systemctl list-unit-files "$1.service" --no-legend 2>/dev/null)" ]]; then
-        st="\e[1;33m$(L "не установлена" "not installed")\e[0m"
+        st="${ESC}[1;33m$(L "не установлена" "not installed")${ESC}[0m"
     elif systemctl is-active --quiet "$1"; then
-        st="\e[1;32m$(L "работает" "running")\e[0m"
+        st="${ESC}[1;32m$(L "работает" "running")${ESC}[0m"
     else
-        st="\e[1;31m$(L "остановлена" "stopped")\e[0m"
+        st="${ESC}[1;31m$(L "остановлена" "stopped")${ESC}[0m"
     fi
-    echo -e "  $(printf '%-10s' "$2") ${st}"
+    printf '%s\n' "  $(printf '%-10s' "$2") ${st}"
 }
 
 action_status() {
@@ -4327,9 +4736,9 @@ action_status() {
     svc_line x-ui     "3x-ui"
     svc_line fail2ban "Fail2ban"
     if command -v ufw >/dev/null 2>&1 && [[ "$(ufw status 2>/dev/null)" == *"Status: active"* ]]; then
-        echo -e "  $(printf '%-10s' "UFW") \e[1;32m$(L "включён" "active")\e[0m"
+        printf '%s\n' "  $(printf '%-10s' "UFW") ${ESC}[1;32m$(L "включён" "active")${ESC}[0m"
     else
-        echo -e "  $(printf '%-10s' "UFW") \e[1;31m$(L "выключен" "inactive")\e[0m"
+        printf '%s\n' "  $(printf '%-10s' "UFW") ${ESC}[1;31m$(L "выключен" "inactive")${ESC}[0m"
     fi
 
     section "Версии" "Versions"
@@ -4382,25 +4791,38 @@ update_system() {
 }
 
 # Обновление самой панели: заменяются только программы в /usr/local/x-ui, база остаётся на месте
-update_panel() {
+update_panel() (
     [[ -f "$XUIDB" ]] || { msg_wrn "3x-ui не установлена." "3x-ui is not installed."; return; }
     say "  Сейчас: $("$XUI_DIR/x-ui" -v 2>/dev/null | head -1)" "  Current: $("$XUI_DIR/x-ui" -v 2>/dev/null | head -1)"
     confirml "Обновить 3x-ui до последней версии? VPN прервётся примерно на минуту, клиенты и настройки сохраняются." \
              "Update 3x-ui to the latest version? VPN will be interrupted for about a minute; clients and settings are kept." n || return
 
-    cp -a "$XUIDB" "/root/x-ui.db.bak.$(date +%s)"
-    msg_inf "Копия базы сохранена в /root/." "A copy of the database was saved to /root/."
-    systemctl stop x-ui 2>/dev/null
-    # В подоболочке: если загрузка сорвётся, die завершит только её, а старая панель останется целой
-    if ( install_panel ); then
-        "$XUI_DIR/x-ui" migrate >/dev/null 2>&1 || true
-        restart_xui
-        msg_ok "3x-ui обновлена: $("$XUI_DIR/x-ui" -v 2>/dev/null | head -1)" "3x-ui updated: $("$XUI_DIR/x-ui" -v 2>/dev/null | head -1)"
-    else
-        systemctl start x-ui 2>/dev/null
-        msg_wrn "Обновление не удалось — запущена прежняя версия панели." "The update failed — the previous panel version was started."
-    fi
-}
+    if [[ -f "$STATE_FILE" ]]; then load_state || return 1; fi
+    stage_release || return 1
+    begin_change release || return 1
+    systemctl stop x-ui || return 1
+    backup_db "$change_dir/db" || return 1
+    local keep_panel_files=y
+    install_panel "$release_stage" || return 1
+    "$XUI_DIR/x-ui" migrate || return 1
+    [[ "$(sqlite3 -readonly "$XUIDB" 'PRAGMA integrity_check;')" == ok ]] || return 1
+    restart_xui
+    local expected port ready attempt
+    expected=$(sqlite3 -readonly -bail "$XUIDB" "SELECT port FROM inbounds WHERE enable=1 AND listen='127.0.0.1';") || return 1
+    for attempt in {1..15}; do
+        ready=y
+        while read -r port; do
+            [[ -z "$port" ]] && continue
+            if ! ss -Hltnp "sport = :$port" | awk -v addr="127.0.0.1:$port" '$4==addr && /xray/ {ok=1} END{exit !ok}'; then
+                ready=n; break
+            fi
+        done <<< "$expected"
+        [[ $ready == y ]] && break
+        sleep 1
+    done
+    [[ $ready == y ]] || { msg_wrn "Xray не готов." "Xray is not ready."; return 1; }
+    msg_ok "3x-ui обновлена." "3x-ui updated."
+)
 
 action_updates() {
     local c
@@ -4410,11 +4832,11 @@ action_updates() {
             "  Your data is not touched: the 3x-ui database, Nginx and Fail2ban configs and certificates stay as they are."
         echo
         if [[ $UPDATE_KIND == patch ]]; then
-            say "  \e[1;33m[1]\e[0m Установить исправление скрипта xpro (версия ${XPRO_VERSION})" \
-                "  \e[1;33m[1]\e[0m Install a fix for the xpro script (version ${XPRO_VERSION})"
+            say "  ${ESC}[1;33m[1]${ESC}[0m Установить исправление скрипта xpro (версия ${XPRO_VERSION})" \
+                "  ${ESC}[1;33m[1]${ESC}[0m Install a fix for the xpro script (version ${XPRO_VERSION})"
         elif [[ -n "$UPDATE_VERSION" ]]; then
-            say "  \e[1;33m[1]\e[0m Обновить скрипт xpro до ${UPDATE_VERSION} (сейчас ${XPRO_VERSION})" \
-                "  \e[1;33m[1]\e[0m Update the xpro script to ${UPDATE_VERSION} (current ${XPRO_VERSION})"
+            say "  ${ESC}[1;33m[1]${ESC}[0m Обновить скрипт xpro до ${UPDATE_VERSION} (сейчас ${XPRO_VERSION})" \
+                "  ${ESC}[1;33m[1]${ESC}[0m Update the xpro script to ${UPDATE_VERSION} (current ${XPRO_VERSION})"
         else
             say "  [1] Проверить обновление скрипта xpro (сейчас ${XPRO_VERSION})" "  [1] Check for an xpro script update (current ${XPRO_VERSION})"
         fi
@@ -4422,7 +4844,7 @@ action_updates() {
         say "  [3] Обновить панель 3x-ui" "  [3] Update the 3x-ui panel"
         say "  [4] Обновить базу GeoIP" "  [4] Update the GeoIP database"
         say "  [0] Назад" "  [0] Back"
-        read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c
+        read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || input_closed
         case "$c" in
             1) action_update ;;
             2) update_system ;;
@@ -4443,7 +4865,7 @@ HEAD_SUB='1;32'        # он же для подзаголовка
 box_border() {    # $1 — левый угол, $2 — правый угол
     local line
     printf -v line '%*s' "$BOX_W" ''
-    echo -e "\e[${HEAD_C}m${1}${line// /═}${2}\e[0m"
+    printf '%s\n' "${ESC}[${HEAD_C}m${1}${line// /═}${2}${ESC}[0m"
 }
 
 box_line() {      # $1 — текст (по центру), $2 — ANSI-стиль текста
@@ -4472,14 +4894,14 @@ show_menu() {
     box_border "╚" "╝"
     # Сообщение об установке команды xpro показываем один раз (clear стирает вывод до меню)
     if [[ -n "$XPRO_NOTE" ]]; then
-        echo -e "  \e[1;32m${XPRO_NOTE}\e[0m"
+        printf '%s\n' "  ${ESC}[1;32m${XPRO_NOTE}${ESC}[0m"
         XPRO_NOTE=""
     fi
-    say "  Состояние 3x-ui: \e[1;33m${status}\e[0m" "  3x-ui status: \e[1;33m${status}\e[0m"
+    say "  Состояние 3x-ui: ${ESC}[1;33m${status}${ESC}[0m" "  3x-ui status: ${ESC}[1;33m${status}${ESC}[0m"
     if load_state 2>/dev/null; then
         # Ссылок на панель и дашборд в шапке нет: секретные пути не должны светиться на экране
         # при каждом запуске (скриншоты, чужие глаза). Они показываются только в пункте [1].
-        [[ $GEOIP_ENABLED == y ]] && say "  GeoIP:   \e[1;32mвключён\e[0m (панель и дашборд — только ${GEOIP_ALLOW_COUNTRY} и whitelist)" "  GeoIP:     \e[1;32menabled\e[0m (panel and dashboard — only ${GEOIP_ALLOW_COUNTRY} and the whitelist)"
+        [[ $GEOIP_ENABLED == y ]] && say "  GeoIP:   ${ESC}[1;32mвключён${ESC}[0m (панель и дашборд — только ${GEOIP_ALLOW_COUNTRY} и whitelist)" "  GeoIP:     ${ESC}[1;32menabled${ESC}[0m (panel and dashboard — only ${GEOIP_ALLOW_COUNTRY} and the whitelist)"
     fi
     echo
     # Пункты про саму панель без установленной 3x-ui не показываем: вместо них — установка.
@@ -4487,28 +4909,28 @@ show_menu() {
     [[ -f "$STATE_FILE" && -f "$XUIDB" ]] && INSTALLED=y
 
     if [[ $INSTALLED == y ]]; then
-        say "  \e[1;32m[1]\e[0m 🔐 Показать доступы (ссылки, подключения, клиенты)" \
-            "  \e[1;32m[1]\e[0m 🔐 Show access details (links, connections, clients)"
-        say "  \e[1;32m[2]\e[0m 👥 Управление пользователями (добавить / удалить клиента)" \
-            "  \e[1;32m[2]\e[0m 👥 Manage users (add / remove a client)"
+        say "  ${ESC}[1;32m[1]${ESC}[0m 🔐 Показать доступы (ссылки, подключения, клиенты)" \
+            "  ${ESC}[1;32m[1]${ESC}[0m 🔐 Show access details (links, connections, clients)"
+        say "  ${ESC}[1;32m[2]${ESC}[0m 👥 Управление пользователями (добавить / удалить клиента)" \
+            "  ${ESC}[1;32m[2]${ESC}[0m 👥 Manage users (add / remove a client)"
     else
-        say "  \e[1;32m[1]\e[0m 🚀 Установить 3x-ui с нуля (Nginx, SSL, UFW, БД)" \
-            "  \e[1;32m[1]\e[0m 🚀 Install 3x-ui from scratch (Nginx, SSL, UFW, DB)"
+        say "  ${ESC}[1;32m[1]${ESC}[0m 🚀 Установить 3x-ui с нуля (Nginx, SSL, UFW, БД)" \
+            "  ${ESC}[1;32m[1]${ESC}[0m 🚀 Install 3x-ui from scratch (Nginx, SSL, UFW, DB)"
     fi
-    say "  \e[1;32m[3]\e[0m 🛠  Настройки сервера (подключения, заглушка, пути, защита, язык / language)" \
-        "  \e[1;32m[3]\e[0m 🛠  Server settings (connections, decoy site, paths, protection, language / язык)"
-    say "  \e[1;32m[4]\e[0m 📊 Статус служб (Nginx, 3x-ui, Fail2ban)" \
-        "  \e[1;32m[4]\e[0m 📊 Service status (Nginx, 3x-ui, Fail2ban)"
+    say "  ${ESC}[1;32m[3]${ESC}[0m 🛠  Настройки сервера (подключения, заглушка, пути, защита, язык / language)" \
+        "  ${ESC}[1;32m[3]${ESC}[0m 🛠  Server settings (connections, decoy site, paths, protection, language / язык)"
+    say "  ${ESC}[1;32m[4]${ESC}[0m 📊 Статус служб (Nginx, 3x-ui, Fail2ban)" \
+        "  ${ESC}[1;32m[4]${ESC}[0m 📊 Service status (Nginx, 3x-ui, Fail2ban)"
     if [[ $UPDATE_KIND == patch ]]; then
-        say "  \e[1;33m[5]\e[0m 🔄 Обновить систему и скрипт — \e[1;33mдоступно исправление\e[0m" \
-            "  \e[1;33m[5]\e[0m 🔄 Update the system and script — \e[1;33ma fix is available\e[0m"
+        say "  ${ESC}[1;33m[5]${ESC}[0m 🔄 Обновить систему и скрипт — ${ESC}[1;33mдоступно исправление${ESC}[0m" \
+            "  ${ESC}[1;33m[5]${ESC}[0m 🔄 Update the system and script — ${ESC}[1;33ma fix is available${ESC}[0m"
     elif [[ -n "$UPDATE_VERSION" ]]; then
-        say "  \e[1;33m[5]\e[0m 🔄 Обновить систему и скрипт — доступна версия \e[1;33m${UPDATE_VERSION}\e[0m" \
-            "  \e[1;33m[5]\e[0m 🔄 Update the system and script — version \e[1;33m${UPDATE_VERSION}\e[0m is available"
+        say "  ${ESC}[1;33m[5]${ESC}[0m 🔄 Обновить систему и скрипт — доступна версия ${ESC}[1;33m${UPDATE_VERSION}${ESC}[0m" \
+            "  ${ESC}[1;33m[5]${ESC}[0m 🔄 Update the system and script — version ${ESC}[1;33m${UPDATE_VERSION}${ESC}[0m is available"
     else
-        say "  \e[1;32m[5]\e[0m 🔄 Обновить систему и скрипт" "  \e[1;32m[5]\e[0m 🔄 Update the system and script"
+        say "  ${ESC}[1;32m[5]${ESC}[0m 🔄 Обновить систему и скрипт" "  ${ESC}[1;32m[5]${ESC}[0m 🔄 Update the system and script"
     fi
-    say "  \e[1;37m[0]\e[0m 🚪 Выход" "  \e[1;37m[0]\e[0m 🚪 Exit"
+    say "  ${ESC}[1;37m[0]${ESC}[0m 🚪 Выход" "  ${ESC}[1;37m[0]${ESC}[0m 🚪 Exit"
     echo
 }
 
@@ -4536,7 +4958,15 @@ install_xpro() {
     local what
     what=$(L "установлена" "installed")
     [[ -f "$XPRO_BIN" ]] && what=$(L "обновлена" "updated")
-    if install -m 755 "$self" "$XPRO_BIN"; then
+    if [[ "$binver" == "$XPRO_VERSION" ]]; then
+        confirml "Локальный файл той же версии отличается. Заменить установленную команду?" \
+                 "Local file differs at the same version. Replace the installed command?" n || return 0
+    fi
+    if ( local tmp
+        tmp=$(mktemp -- "$(dirname "$XPRO_BIN")/.xpro-local.XXXXXXXX") || exit 1
+        trap 'rm -f -- "$tmp"' EXIT
+        install -m 755 -- "$self" "$tmp" && bash -n "$tmp" && mv -fT -- "$tmp" "$XPRO_BIN"
+    ); then
         XPRO_NOTE=$(L "Команда xpro ${what}: теперь меню можно вызывать из любого места — sudo xpro" \
                       "The xpro command is ${what}: the menu can now be opened from anywhere — sudo xpro")
         msg_ok "$XPRO_NOTE"
@@ -4552,103 +4982,81 @@ install_xpro() {
 #     ради которых не хочется выпускать отдельную версию;
 #   • файл совпадает — обновлять нечего.
 # Сама замена файла — только по пункту меню и после подтверждения.
-XPRO_UPDATE_URL="https://raw.githubusercontent.com/sheijuro/xpro-deploy/main/xpro.sh"
+XPRO_UPDATE_URL="https://api.github.com/repos/sheijuro/xpro-deploy/contents/xpro.sh?ref=main"
 UPDATE_VERSION=""          # номер версии в репозитории, если есть что ставить
 UPDATE_KIND=""             # version — новая версия, patch — исправление той же версии
 
-# xpro_fetch КУДА [ТАЙМАУТ] [head] — скачать скрипт из репозитория ("-" = в stdout).
-# С третьим аргументом "head" запрашиваются только первые 8 КБ файла: номер версии стоит
-# в самом начале, а качать весь скрипт ради одной строки на медленном канале незачем.
+# Один ответ GitHub Contents API содержит файл и идентификатор его Git blob.
 xpro_fetch() {
-    local out="$1" t="${2:-5}" part="${3:-}" url
-    # GitHub несколько минут отдаёт прежнюю копию файла из кэша. Уникальный хвост адреса
-    # (?t=время) и заголовок no-cache заставляют получить свежую версию сразу после загрузки.
-    url="${XPRO_UPDATE_URL}?t=$(date +%s)"
+    local out="$1" t="$2" meta="$1.json"
     if command -v curl >/dev/null 2>&1; then
-        local args=(-4 -fsSL --max-time "$t" -H 'Cache-Control: no-cache' -o "$out")
-        [[ -n "$part" ]] && args+=(-r 0-8191)
-        curl "${args[@]}" "$url" 2>/dev/null
+        curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 8 --max-time "$t" \
+            -H 'Cache-Control: no-cache' -o "$meta" "$XPRO_UPDATE_URL" || return 1
     else
-        local args=(-4 -q -T "$t" -t 1 --header='Cache-Control: no-cache' -O "$out")
-        [[ -n "$part" ]] && args+=(--header="Range: bytes=0-8191")
-        wget "${args[@]}" "$url" 2>/dev/null
+        timeout "$t" wget --https-only -q -T 10 -t 1 -O "$meta" "$XPRO_UPDATE_URL" || return 1
     fi
+    python3 - "$meta" "$out" <<'PY'
+import base64, hashlib, json, pathlib, sys
+entry = json.loads(pathlib.Path(sys.argv[1]).read_bytes())
+if (entry.get('path'), entry.get('type'), entry.get('encoding')) != ('xpro.sh', 'file', 'base64'):
+    sys.exit(1)
+data = base64.b64decode(''.join(entry['content'].split()), validate=True)
+blob = b'blob ' + str(len(data)).encode() + b'\0' + data
+if len(data) != entry['size'] or hashlib.sha1(blob).hexdigest() != entry['sha']:
+    sys.exit(1)
+pathlib.Path(sys.argv[2]).write_bytes(data)
+PY
 }
 
 # Файл, который сейчас работает (установленная команда xpro или запущенный xpro.sh)
 xpro_self() { readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "$XPRO_BIN"; }
 
-# check_update [ТАЙМАУТ] — код возврата: 0 — проверка выполнена, 1 — репозиторий не ответил.
+# check_update КАНДИДАТ — проверить и оставить ровно тот файл, который будет установлен.
 # Скачивается весь файл (около 250 КБ): по нему видно и номер версии, и любые мелкие правки.
 check_update() {
-    local tmp remote self
-    tmp=$(mktemp)
-    if ! xpro_fetch "$tmp" "${1:-20}" || ! grep -q '^XPRO_VERSION=' "$tmp"; then
-        rm -f "$tmp"; return 1
-    fi
-    remote=$(grep -m1 -oP '^XPRO_VERSION="\K[0-9]+\.[0-9]+\.[0-9]+' "$tmp")
+    local tmp="$1" remote self
     UPDATE_VERSION=""; UPDATE_KIND=""
-    if [[ "$remote" != "$XPRO_VERSION" \
-          && "$(printf '%s\n' "$XPRO_VERSION" "$remote" | sort -V | tail -1)" == "$remote" ]]; then
-        UPDATE_VERSION="$remote"; UPDATE_KIND="version"
-    elif [[ "$remote" == "$XPRO_VERSION" ]]; then
-        self=$(xpro_self)
-        if [[ -f "$self" ]] && ! cmp -s "$tmp" "$self"; then
-            UPDATE_VERSION="$remote"; UPDATE_KIND="patch"
-        fi
+    xpro_fetch "$tmp" 60 || return 1
+    [[ "$(head -n1 "$tmp")" == '#!/bin/bash' ]] && bash -n "$tmp" || return 1
+    remote=$(sed -nE 's/^XPRO_VERSION="([0-9]+\.[0-9]+\.[0-9]+)"([[:space:]]*(#.*)?)$/\1/p' "$tmp")
+    [[ "$remote" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    self=$(xpro_self)
+    if [[ "$remote" == "$XPRO_VERSION" ]]; then
+        if ! cmp -s "$tmp" "$self"; then UPDATE_KIND=patch; UPDATE_VERSION="$remote"; fi
+    elif [[ "$(printf '%s\n' "$remote" "$XPRO_VERSION" | sort -V | tail -1)" == "$remote" ]]; then
+        UPDATE_KIND=version; UPDATE_VERSION="$remote"
     fi
-    # Версия в репозитории ниже установленной — ничего не предлагаем: это не обновление, а откат
-    rm -f "$tmp"
     return 0
 }
 
 action_update() {
-    msg_inf "Проверка обновлений..." "Checking for updates..."
-    if ! check_update 30; then
-        msg_wrn "Репозиторий не ответил — попробуйте ещё раз позже." \
-                "The repository did not respond — try again later."
-        return
-    fi
-    if [[ -z "$UPDATE_VERSION" ]]; then
-        msg_ok "Установлена последняя версия (${XPRO_VERSION}), обновлять нечего." \
-               "You have the latest version (${XPRO_VERSION}), nothing to update."
-        return
-    fi
-    if [[ $UPDATE_KIND == patch ]]; then
-        msg_inf "Доступно исправление версии ${XPRO_VERSION}: файл в репозитории изменился, номер версии тот же." \
-                "A fix for version ${XPRO_VERSION} is available: the file in the repository changed, the version number is the same."
-    else
-        msg_inf "Доступна версия ${UPDATE_VERSION} (у вас ${XPRO_VERSION})." \
-                "Version ${UPDATE_VERSION} is available (you have ${XPRO_VERSION})."
-    fi
-    confirml "Обновить скрипт? Установленная 3x-ui и её настройки не затрагиваются." \
-             "Update the script? The installed 3x-ui and its settings are not affected." y || return
-
-    local tmp
-    tmp=$(mktemp)
-    if ! xpro_fetch "$tmp" 120; then
-        rm -f "$tmp"
-        msg_wrn "Не удалось скачать новую версию." "Failed to download the new version."; return
-    fi
-    # Не заменяем рабочий скрипт чем попало: это должен быть наш bash-скрипт без синтаксических ошибок
-    if [[ "$(head -c 11 "$tmp")" != '#!/bin/bash' ]] || ! grep -q '^XPRO_VERSION=' "$tmp" || ! bash -n "$tmp" 2>/dev/null; then
-        rm -f "$tmp"
-        msg_wrn "Скачанный файл не прошёл проверку — обновление отменено." \
-                "The downloaded file failed validation — update cancelled."; return
-    fi
-    [[ -f "$XPRO_BIN" ]] && cp -a "$XPRO_BIN" "${XPRO_BIN}.bak"
-    install -m 755 "$tmp" "$XPRO_BIN"
-    rm -f "$tmp"
-    if [[ $UPDATE_KIND == patch ]]; then
-        msg_ok "Исправление установлено. Прежний файл сохранён в ${XPRO_BIN}.bak. Перезапуск..." \
-               "The fix is installed. The previous file is kept in ${XPRO_BIN}.bak. Restarting..."
-    else
-        msg_ok "Скрипт обновлён до ${UPDATE_VERSION}. Прежняя версия сохранена в ${XPRO_BIN}.bak. Перезапуск..." \
-               "The script was updated to ${UPDATE_VERSION}. The previous version is kept in ${XPRO_BIN}.bak. Restarting..."
-    fi
-    sleep 1
-    exec "$XPRO_BIN"
+    install_xpro_update
+    case $? in
+        10) exec "$XPRO_BIN" 9>&- ;;
+        0) return 0 ;;
+        *) msg_wrn "Обновление не применено." "Update was not applied."; return 1 ;;
+    esac
 }
+
+install_xpro_update() (
+    local dir candidate
+    dir=$(mktemp -d -- "$(dirname "$XPRO_BIN")/.xpro-update.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$dir"' EXIT
+    candidate="$dir/xpro"
+    check_update "$candidate" || return 1
+    if [[ -z "$UPDATE_KIND" ]]; then
+        msg_inf "Обновлений нет." "No updates available."; return 0
+    fi
+    msg_inf "Кандидат $UPDATE_VERSION, SHA-256: $(sha256sum "$candidate" | cut -d' ' -f1)" \
+            "Candidate $UPDATE_VERSION, SHA-256: $(sha256sum "$candidate" | cut -d' ' -f1)"
+    confirml "Заменить скрипт версией из репозитория (локальные исправления могут отличаться)?" \
+             "Replace the script with the repository version (local fixes may differ)?" n || return 0
+    if [[ -f "$XPRO_BIN" ]]; then
+        cp -p -- "$XPRO_BIN" "$dir/previous" && mv -fT -- "$dir/previous" "${XPRO_BIN}.bak" || return 1
+    fi
+    chmod 755 "$candidate" && mv -fT -- "$candidate" "$XPRO_BIN" || return 1
+    return 10
+)
 
 main_menu() {
     local choice
@@ -4684,30 +5092,30 @@ fi
 # проверяется, жив ли записанный процесс и действительно ли это xpro; мёртвая блокировка перехватывается сама.
 LOCK_FILE="/run/xpro.lock"
 
-lock_owner_alive() {      # PID → 0, если этот процесс жив и это xpro (а не чужой процесс с тем же номером)
-    [[ "$1" =~ ^[0-9]+$ ]] || return 1
-    kill -0 "$1" 2>/dev/null || return 1
-    tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q 'xpro'
+acquire_lock() {
+    exec 9>>"$LOCK_FILE" || exit 1
+    flock -n 9 || die "Другой экземпляр xpro уже запущен." "Another xpro session is running."
 }
 
-acquire_lock() {
-    local pid
-    pid=$(cat "$LOCK_FILE" 2>/dev/null)
-    if [[ -n "$pid" && "$pid" != "$$" ]] && lock_owner_alive "$pid"; then
-        echo "xpro уже запущен в другом окне (процесс ${pid}). Закройте его и повторите."
-        echo "Если то окно зависло или потеряно: kill ${pid}"
-        echo "xpro is already running in another session (process ${pid}). Close it and try again."
-        echo "If that session is hung or lost: kill ${pid}"
-        exit 1
-    fi
-    echo "$$" > "$LOCK_FILE"
-    # Снимаем блокировку при любом завершении, но только свою и только из основного процесса
-    trap '[[ $BASHPID == "$$" && "$(cat "$LOCK_FILE" 2>/dev/null)" == "$$" ]] && rm -f "$LOCK_FILE"' EXIT
-}
 acquire_lock
 
+# Обновляем созданные предыдущими версиями cron-скрипты при первом запуске волны.
+if [[ -f "$GEOIP_UPDATER" ]] && ! grep -Fq 'get_with_prefix_len' "$GEOIP_UPDATER"; then
+    write_geoip_updater || die "Ошибка обновления GeoIP cron." "Failed to update GeoIP cron."
+fi
 load_lang || choose_lang       # язык спрашивается один раз, при первом запуске
+if [[ -f "$DASH_GEN" ]] && ! grep -Fq 'chmod 640 "$tmp"' "$DASH_GEN"; then
+    dash_write_web_files && dash_write_generator && dash_localize || exit 1
+    if [[ -f "$DASH_ROOT/api/data.html" ]]; then
+        chown root:www-data "$DASH_ROOT/api/data.html" && chmod 640 "$DASH_ROOT/api/data.html" || exit 1
+    fi
+    "$DASH_GEN" || exit 1
+fi
 install_xpro
+if [[ -f "$STATE_FILE" && ! -f "$STATE_DIR/acme-wave2-ready" ]]; then
+    ( load_state && setup_renewal_hooks ) ||
+        msg_wrn "Миграция ACME не завершена. Проверьте конфигурацию Certbot." "ACME migration incomplete. Check Certbot configuration."
+fi
 # Проверки обновлений при запуске нет: сетевой запрос задерживал появление меню.
 # Она выполняется по запросу — главное меню → «Обновить систему и скрипт».
 main_menu
