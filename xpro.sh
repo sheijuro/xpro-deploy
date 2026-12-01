@@ -2488,14 +2488,65 @@ dash_upgrade() (
     done
     [[ "$ready" == y ]] || return 1
     if [[ -f "$DASH_NGINX_CONF" ]]; then cp -p "$DASH_NGINX_CONF" "$tmp/old" || return 1; fi
+    local dash_hash='map_hash_bucket_size 128;' conf rc
+    for conf in /etc/nginx/nginx.conf /etc/nginx/conf.d/*.conf; do
+        [[ -f "$conf" && ! "$conf" -ef "$DASH_NGINX_CONF" ]] || continue
+        if grep -qw -- map_hash_bucket_size "$conf"; then
+            # nginx.conf can contain both http and stream; conf.d is included inside http.
+            if python3 - "$conf" <<'NGINX_HTTP_HASH'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+context = [] if path == Path('/etc/nginx/nginx.conf') else ['http']
+tokens = re.compile(r"""\#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\$\{[^}]*\}|\\.|[{};]|[^\s{};\#"'\\]+""")
+directive = None
+for match in tokens.finditer(path.read_text(encoding='utf-8', errors='surrogateescape')):
+    token = match.group()
+    if token.startswith('#'):
+        continue
+    if token == '{':
+        context.append(directive)
+        directive = None
+    elif token == '}':
+        if context:
+            context.pop()
+        directive = None
+    elif token == ';':
+        if context == ['http'] and directive == 'map_hash_bucket_size':
+            sys.exit(0)
+        directive = None
+    elif directive is None:
+        directive = token
+sys.exit(3)
+NGINX_HTTP_HASH
+            then
+                dash_hash=''
+                break
+            else
+                rc=$?
+                [[ "$rc" == 3 ]] || return 1
+            fi
+        else
+            rc=$?
+            [[ "$rc" == 1 ]] || return 1
+        fi
+    done
     # Внутренний сервер: только loopback, HTTP, без сертификатов
     cat > "$tmp/nginx" <<EOF
 # Дашборд Fail2ban — создано xpro.sh.
 # Слушает ТОЛЬКО 127.0.0.1 по HTTP. Снаружи: https://<основной домен>/<секретный путь>/
 limit_req_zone \$binary_remote_addr zone=f2b_dash:1m rate=30r/m;
+$dash_hash
+upstream xpro_dashboard_api {
+    server 127.0.0.1:63035;
+    keepalive 4;
+    keepalive_timeout 65s;
+}
 map \$uri \$xpro_dash_cache {
     default "no-cache, must-revalidate";
-    /assets/echarts-5.6.0.min.js "public, max-age=31536000, immutable";
+    ~*^/assets/echarts[.]5[.]6[.]0[.]min[.]js$ "public, max-age=31536000, immutable";
     ~^/api/ "no-store";
 }
 
@@ -2541,7 +2592,9 @@ server {
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Xpro-Key "$key";
         proxy_set_header Authorization "";
-        proxy_pass http://127.0.0.1:63035;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_pass http://xpro_dashboard_api;
     }
     location @f2b_dash_denied {
         default_type application/json;
@@ -2604,47 +2657,61 @@ dash_remove_files() {
 
 dash_write_web_files() {
     cat > "$DASH_ROOT/index.html" <<'DASH_HTML' || return 1
-<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Fail2ban</title><link rel="stylesheet" href="./assets/style.css"><main><header><div><h1 id="title"></h1><p id="subtitle"></p></div><div id="actions" hidden><button id="logout"></button> <label><input id="auto" type="checkbox" checked> Auto · 30s</label> <button id="refresh"></button></div></header>
-<form id="login"><input id="user" autocomplete="username" required><input id="pass" type="password" autocomplete="current-password" required><button id="enter"></button></form>
-<section id="view" hidden><div id="kpis"></div><div class="charts"><article><div class="bar"><h2 id="activity"></h2><select id="period"></select></div><div class="chart" id="bars"></div></article><article><h2 id="distribution"></h2><div class="chart donut" id="pie"></div><table id="jails"></table></article></div><article><div class="bar"><h2 id="blocked"></h2><time id="stamp"></time></div><div class="filters"><input id="search"><select id="filter"></select></div><div class="scroll"><table id="rows"></table></div></article></section>
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Fail2ban</title><link rel="stylesheet" href="./assets/style.css"><main><header id='head' hidden><div><h1 id="title"></h1><p id="status"></p></div><div id="actions" hidden><button id="lang">RU / EN</button> <button id="logout"></button> <label><input id="auto" type="checkbox" checked> Auto · 60s</label> <button id="refresh"></button></div></header>
+<form id="login"><h1 id="loginTitle"></h1><p id="subtitle"></p><input id="user" autocomplete="username" required><input id="pass" type="password" autocomplete="current-password" required><p id="loginError" class="bad" role="alert" hidden></p><button id="enter"></button></form>
+<section id="view" hidden><div id="kpis"></div><div class="charts"><article><div class="bar"><h2 id="activity"></h2><select id="period"></select></div><div class="chart" id="bars"></div></article><article><h2 id="distribution"></h2><div class="chart donut" id="pie"></div><table id="jails"></table></article></div><article><div class="bar"><h2 id="blocked"></h2><time id="stamp"></time></div><div class="filters"><input id="search"><select id="filter"></select><span id="found"></span></div><div class="scroll"><table id="rows"></table></div></article></section>
 <dialog id="modal"><h2 id="confirmTitle"></h2><dl id="detail"></dl><p id="warning"></p><button id="cancel"></button> <button id="confirm"></button></dialog><div id="toast" role="status" hidden></div></main><script src="./assets/echarts-5.6.0.min.js"></script><script src="./assets/app.js"></script></html>
 DASH_HTML
     cat > "$DASH_ROOT/assets/style.css" <<'DASH_CSS' || return 1
 *{box-sizing:border-box}body{margin:0;background:#000;color:#ededf0;font:15px Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1800px;margin:auto;padding:clamp(16px,4vw,64px)}header,.bar,.filters{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{margin-bottom:28px}h1{font-size:clamp(32px,4vw,56px);letter-spacing:-.05em;margin:0}p,time,dt,th{color:#9999a5}h2{font-size:18px}button,input,select{background:#121216;color:inherit;border:1px solid #33333b;border-radius:7px;padding:9px;font:inherit;max-width:100%}button,select{cursor:pointer}article,#login,dialog{background:#09090b;border:1px solid #1e1e24;border-radius:12px;padding:18px;min-width:0}article:hover{border-color:#2e2e38}article,button{transition:all .22s cubic-bezier(.22,1,.36,1)}#login{display:grid;max-width:360px;gap:12px}[hidden]{display:none!important}#kpis,.charts{display:grid;gap:12px;margin-bottom:12px}#kpis{grid-template-columns:repeat(5,minmax(0,1fr))}.charts{grid-template-columns:1.6fr 1fr}.chart{height:250px}.donut{height:150px}b,time,td,dd{font-family:"JetBrains Mono",ui-monospace,monospace}b{display:block;font-size:26px;margin-top:12px}.ok{color:#52d69c}.bad{color:#ff737f}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:9px 5px;border-bottom:1px solid #1e1e24}.filters{justify-content:flex-start;margin:14px 0}dialog{color:inherit;max-width:min(420px,90vw)}dialog::backdrop{background:#000b}dd{margin:4px 0 12px}#confirm{background:#244fa9}#toast{position:fixed;bottom:20px;right:20px;background:#102019;border:1px solid #36624c;padding:14px;border-radius:8px}.busy:before{content:"";display:inline-block;width:12px;height:12px;border:2px solid #888;border-top-color:transparent;border-radius:50%;animation:spin .7s linear infinite;margin-right:6px}.loading b{background:#202027;color:transparent;animation:pulse 1s alternate infinite}@keyframes pulse{to{opacity:.35}}@keyframes spin{to{transform:rotate(360deg)}}@media(max-width:800px){#kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.charts{grid-template-columns:1fr}#kpis article:first-child{grid-column:span 2}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+main:has(#login:not([hidden])){min-height:100vh;display:flex;align-items:center;justify-content:center;background:#000}
+#login{width:100%;max-width:380px;background:#0a0a0a;border:1px solid #1c1c1c;border-radius:16px;padding:32px;box-shadow:0 20px 50px rgba(0,0,0,.8)}
+h1{font-size:30px}#login p,#status{margin:0 0 8px}input:focus-visible{outline:2px solid #3b82f6;outline-offset:2px}#enter{background:#eee;color:#111;font-weight:650}
+#kpis{grid-template-columns:repeat(4,minmax(0,1fr))}article{background:#0a0a0a;border:1px solid #1a1a1a;border-radius:14px}#kpis b{color:#fff}
+#status:before,.badge:before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:currentColor;margin-right:7px}.badge{border-radius:16px}.missing,#found{color:#999}#rows td:last-child button:hover,#confirm:hover{background:#641e29;border-color:#e35e70}
+@media(max-width:800px){#kpis{grid-template-columns:repeat(2,minmax(0,1fr))}#kpis article:first-child{grid-column:auto}}
 DASH_CSS
     cat > "$DASH_ROOT/assets/app.js" <<'DASH_JS' || return 1
 'use strict';
 const $=id=>document.getElementById(id), t=(ru,en)=>document.documentElement.lang==='en'?en:ru;
-const labels=[t('Служба','Service'),t('Активные джейлы','Active jails'),t('Сейчас заблокировано','Currently banned'),t('Всего зарегистрировано','Service total'),t('Баны за 24 часа','Bans in 24 hours')];
-const cols=['IP',t('Джейл','Jail'),t('Бан','Banned at'),t('Попытки','Attempts'),t('Действие','Action')];
+const palette=['#60a5fa','#2dd4bf','#a78bfa','#fbbf24','#fb7185','#93c5fd'];
+let labels,cols;
+function localize(){
+labels=[t('Активных банов сейчас','Active bans now'),t('Заблокировано за 24ч','Bans in 24h'),t('Всего заблокировано (счётчик)','Total bans (counter)'),t('Активных джейлов','Active jails')];
+cols=['IP',t('Джейл','Jail'),t('Бан','Banned at'),t('Попытки','Attempts'),t('Действие','Action')];
+const texts={loginTitle:t("Безопасность","Security"),logout:t("Выйти","Sign out"),title:t('Безопасность','Security'),subtitle:t('Fail2ban • Панель управления','Fail2ban • Control panel'),refresh:t('Обновить','Refresh'),enter:t('Войти','Sign in'),activity:t('Активность банов','Ban activity'),distribution:t('Распределение по джейлам','Bans by jail'),blocked:t('Заблокированные IP','Blocked IPs'),confirmTitle:t('Разбанить IP?','Unban IP?'),warning:t('Доступ с этого IP в выбранном джейле будет немедленно восстановлен.','This jail will immediately restore access for this IP.'),cancel:t('Отмена','Cancel'),confirm:t('Да, разбанить','Yes, unban')};
+for(const [id,value] of Object.entries(texts))$(id).textContent=value;
+$('user').placeholder=t('Логин','Username');$('pass').placeholder=t('Пароль','Password');$('search').placeholder=t('Поиск по IP','Search IP');
+const period=$('period').value||'24';$('period').replaceChildren(option(t('24 часа','24 hours'),24),option(t('7 дней','7 days'),168),option(t('30 дней','30 days'),720));$('period').value=period;
+}
 function node(tag,text){const n=document.createElement(tag);n.textContent=text;return n}
 function button(text,click){const b=node('button',text);b.onclick=click;return b}
 function option(name,value){return new Option(name,value)}
-const texts={title:t('Безопасность','Security'),subtitle:t('Fail2ban и управление блокировками','Fail2ban and ban management'),refresh:t('Обновить','Refresh'),enter:t('Войти','Sign in'),activity:t('Активность банов','Ban activity'),distribution:t('Распределение по джейлам','Bans by jail'),blocked:t('Заблокированные IP','Blocked IPs'),confirmTitle:t('Разбанить IP?','Unban IP?'),warning:t('Доступ с этого IP в выбранном джейле будет немедленно восстановлен.','This jail will immediately restore access for this IP.'),cancel:t('Отмена','Cancel'),confirm:t('Да, разбанить','Yes, unban')};
-for(const [id,value] of Object.entries(texts))$(id).textContent=value;
-$('user').placeholder=t('Логин','Username');$('pass').placeholder=t('Пароль','Password');$('search').placeholder=t('Поиск по IP','Search IP');
-$('period').append(option(t('24 часа','24 hours'),24),option(t('7 дней','7 days'),168),option(t('30 дней','30 days'),720));
+localize();
 let auth='',data=null,charts,chosen,busy=false,timer;
-const date=s=>s==null?'—':new Date(s*1000).toLocaleString(document.documentElement.lang);
+const date=s=>s==null?t('нет данных','no data'):new Date(s*1000).toLocaleString(document.documentElement.lang);
 function notify(message,error=false){const n=$('toast');clearTimeout(timer);n.textContent=message;n.className=error?'bad':'ok';n.hidden=false;timer=setTimeout(()=>n.hidden=true,4500)}
 async function request(path,body){const headers={Authorization:'Basic '+auth};if(body)Object.assign(headers,{'Content-Type':'application/json','X-Requested-With':'XMLHttpRequest'});const r=await fetch('./api/'+path,{method:body?'POST':'GET',headers,body:body&&JSON.stringify(body),cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);return r.json()}
 function row(table,items,tag='td'){const tr=table.insertRow();for(const item of items){const cell=document.createElement(tag);if(item instanceof Node)cell.append(item);else cell.textContent=item;tr.append(cell)}return tr}
 function filter(j){$('filter').value=j;table()}
-function table(){const out=$('rows');out.replaceChildren();row(out,cols,'th');for(const ban of data.bans){const [ip,j,stamp,n]=ban;if(!ip.includes($('search').value)||($('filter').value&&$('filter').value!==j))continue;row(out,[button(ip,()=>navigator.clipboard.writeText(ip).then(()=>notify(t('IP скопирован','IP copied')))),j,date(stamp),n??'—',button(t('Разбанить','Unban'),()=>{chosen=ban;$('detail').replaceChildren();[ip,j,date(stamp),n??'—'].forEach((v,i)=>$('detail').append(node('dt',cols[i]),node('dd',v)));$('modal').showModal()})])}}
-function graph(){if(!data)return;const n=Number($('period').value),step=n===24?1:24,values=[],names=[];if(data.hours){const h=data.hours.slice(-n);for(let i=0;i<n;i+=step){values.push(h.slice(i,i+step).reduce((a,b)=>a+b,0));names.push(date((Math.floor(data.now/3600)-n+1+i)*3600))}}
+function table(){const out=$('rows');out.replaceChildren();row(out,cols,'th');let matches=0;for(const ban of data.bans){const [ip,j,stamp,n]=ban;if(!ip.includes($('search').value)||($('filter').value&&$('filter').value!==j))continue;matches++;row(out,[button(ip,()=>navigator.clipboard.writeText(ip).then(()=>notify(t('IP скопирован','IP copied')))),j,date(stamp),n??t('нет данных','no data'),button(t('Разбанить','Unban'),()=>{chosen=ban;$('detail').replaceChildren();[ip,j,date(stamp),n??t('нет данных','no data')].forEach((v,i)=>$('detail').append(node('dt',cols[i]),node('dd',v)));$('modal').showModal()})]);const cells=out.rows[out.rows.length-1].cells;if(stamp==null)cells[2].className='missing';if(n==null)cells[3].className='missing'}$('found').textContent=t('Найдено: ','Matches: ')+matches}
+function graph(){if(!data)return;const n=Number($('period').value),step=n===24?1:24,values=[],names=[];if(data.hours){const h=data.hours.slice(-n);for(let i=0;i<n;i+=step){values.push(h.slice(i,i+step).reduce((a,b)=>a+b,0));const d=new Date((Math.floor(data.now/3600)-n+1+i)*3600000),pad=v=>String(v).padStart(2,'0');names.push(n===24?pad(d.getHours())+':00':pad(d.getDate())+'.'+pad(d.getMonth()+1))}}
 const tip={trigger:'axis',renderMode:'richText',backgroundColor:'#17171c',textStyle:{color:'#eee'},axisPointer:{type:'cross'}};
-charts[0].setOption({tooltip:tip,grid:{left:40,right:18,bottom:40},xAxis:{type:'category',data:names},yAxis:{type:'value',minInterval:1,splitLine:{lineStyle:{color:'#202026'}}},series:[{type:'bar',data:values,itemStyle:{color:'#3b82f6'}}]});
-charts[1].setOption({tooltip:{renderMode:'richText'},series:[{type:'pie',radius:['52%','80%'],label:{show:false},data:data.jails.map(j=>({name:j.name,value:j.current}))}]})}
+charts[0].setOption({tooltip:tip,grid:{left:40,right:18,bottom:40},xAxis:{type:'category',data:names,axisLabel:{hideOverlap:true}},yAxis:{type:'value',minInterval:1,splitLine:{lineStyle:{color:'#141414'}}},series:[{type:'bar',data:values,itemStyle:{borderRadius:[6,6,0,0],color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:'#3b82f6'},{offset:1,color:'#1d4ed8'}])}}]});
+charts[1].setOption({color:palette,title:{text:String(data.jails.reduce((v,j)=>v+j.current,0)),subtext:t('сейчас','now'),left:'center',top:'center',textStyle:{color:'#fff',fontSize:24},subtextStyle:{color:'#aaa'},itemGap:2},tooltip:{renderMode:'richText'},series:[{type:'pie',radius:['64%','80%'],stillShowZeroSum:false,label:{show:false},data:data.jails.map(j=>({name:j.name,value:j.current}))}]})}
 function skeleton(){const k=$('kpis');k.replaceChildren();for(const l of labels){const a=node('article',l);a.append(node('b','—'));k.append(a)}}
-async function refresh(){if(busy)return;busy=true;$('refresh').classList.add('busy');try{data=await request('summary');$('login').hidden=true;$('view').hidden=false;$('actions').hidden=false;if(!charts){charts=['bars','pie'].map(id=>echarts.init($(id)));charts[1].on('click',e=>filter(e.name));window.addEventListener('resize',()=>charts.forEach(c=>c.resize()))}
-const js=data.jails,total=key=>js.reduce((n,j)=>n+j[key],0);const vals=[data.online?t('Работает','Running'):t('Остановлена','Stopped'),js.length,total('current'),total('total'),data.count??'—'];$('kpis').querySelectorAll('b').forEach((b,i)=>{b.textContent=vals[i];b.className=i?'':data.online?'ok':'bad'});
-const sel=$('filter'),old=sel.value;sel.replaceChildren(option(t('Все джейлы','All jails'),''));const jt=$('jails');jt.replaceChildren();row(jt,[cols[1],t('Сейчас','Current'),t('Счётчик службы','Service total')],'th');for(const j of js){sel.add(option(j.name,j.name));row(jt,[button(j.name,()=>filter(j.name)),j.current,j.total])}sel.value=js.some(j=>j.name===old)?old:'';$('stamp').textContent=date(data.now);graph();table()
-}catch(e){notify(e.message,true);if(!$('login').hidden)$('view').hidden=true}finally{busy=false;$('view').classList.remove('loading');$('refresh').classList.remove('busy')}}
-$('login').onsubmit=e=>{e.preventDefault();auth=btoa(Array.from(new TextEncoder().encode($('user').value+':'+$('pass').value),b=>String.fromCharCode(b)).join(''));$('pass').value='';skeleton();$('view').hidden=false;$('view').classList.add('loading');refresh()};
-$('period').onchange=graph;$('filter').onchange=table;$('search').oninput=table;$('refresh').onclick=refresh;setInterval(()=>{if(data&&$('auto').checked&&!document.hidden)refresh()},30000);
+async function refresh(){if(busy)return;busy=true;$('refresh').classList.add('busy');try{data=await request('summary');$('login').hidden=true;$('head').hidden=false;$('view').hidden=false;$('actions').hidden=false;render()}catch(e){handleError(e)}finally{busy=false;$('view').classList.remove('loading');$('refresh').classList.remove('busy')}}
+function render(){if(!charts){charts=['bars','pie'].map(id=>echarts.init($(id)));charts[1].on('click',e=>filter(e.name));window.addEventListener('resize',()=>charts.forEach(c=>c.resize()))}
+const js=data.jails,total=key=>js.reduce((n,j)=>n+j[key],0);const vals=[total('current'),data.count??t('нет данных','no data'),total('total'),js.length];$('kpis').querySelectorAll('b').forEach((b,i)=>b.textContent=vals[i]);
+$('status').textContent='Fail2ban: '+(data.online?t('активен','active'):t('недоступен','unavailable'));$('status').className=data.online?'ok':'bad';
+const sel=$('filter'),old=sel.value;sel.replaceChildren(option(t('Все джейлы','All jails'),''));const jt=$('jails');jt.replaceChildren();row(jt,[cols[1],t('Сейчас','Current'),t('Счётчик службы','Service total')],'th');for(const j of js){sel.add(option(j.name,j.name));const badge=button(j.name,()=>filter(j.name));badge.className='badge';badge.style.color=palette[(sel.options.length-2)%palette.length];row(jt,[badge,j.current,j.total])}sel.value=js.some(j=>j.name===old)?old:'';$('stamp').textContent=date(data.now);graph();table()
+}
+function handleError(e){if(!$('login').hidden){$('loginError').hidden=false;$('loginError').textContent=e.message==='HTTP 403'?t('Неверный логин или пароль','Invalid username or password'):e.message}else notify(e.message,true)}
+$('login').onsubmit=e=>{e.preventDefault();auth=btoa(Array.from(new TextEncoder().encode($('user').value+':'+$('pass').value),b=>String.fromCharCode(b)).join(''));$('pass').value='';skeleton();$('loginError').hidden=true;$('view').classList.add('loading');refresh()};
+$('period').onchange=graph;$('filter').onchange=table;$('search').oninput=table;$('refresh').onclick=refresh;setInterval(()=>{if(data&&$('auto').checked&&!document.hidden)refresh()},60000);
 $('cancel').onclick=()=>$('modal').close();$('modal').onclick=e=>{if(e.target===$('modal')&&!$('confirm').disabled)$('modal').close()};$('modal').oncancel=e=>{if($('confirm').disabled)e.preventDefault()};
 $('confirm').onclick=async()=>{const [ip,jail]=chosen;const b=$('confirm');b.disabled=true;$('cancel').disabled=true;b.classList.add('busy');try{await request('unban',{ip,jail});$('modal').close();notify(t('IP '+ip+' разбанен в '+jail,'Unbanned '+ip+' in '+jail));while(busy)await new Promise(r=>setTimeout(r,50));await refresh()}catch(e){notify(e.message,true)}finally{b.disabled=false;$('cancel').disabled=false;b.classList.remove('busy')}};
-$('logout').textContent=t('Выйти','Sign out');$('logout').onclick=()=>location.reload();
+$('lang').onclick=()=>{document.documentElement.lang=document.documentElement.lang==='ru'?'en':'ru';localize();skeleton();if(data)render()};$('logout').onclick=()=>location.reload();
 DASH_JS
     chmod 644 "$DASH_ROOT/index.html" "$DASH_ROOT/assets/"{style.css,app.js} || return 1
     dash_localize
@@ -2743,13 +2810,18 @@ def allowed(now):
         return True
 
 class API(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def setup(self):
         super().setup()
-        self.connection.settimeout(8)
+        self.connection.settimeout(75)
 
     def reply(self, status, value):
         data = json.dumps(value).encode()
         self.send_response(status)
+        if status >= 400 or "Transfer-Encoding" in self.headers or (self.command == "GET" and "Content-Length" in self.headers):
+            self.close_connection = True
+            self.send_header("Connection", "close")
         self.send_header('Content-Type','application/json')
         self.send_header('Cache-Control','no-store')
         self.send_header('Content-Length',str(len(data)))

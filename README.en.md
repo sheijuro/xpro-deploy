@@ -45,7 +45,7 @@ The interface language (English or Russian) is chosen on the first run and can b
 - 👥 **Client management from the terminal.** Add and remove clients without opening the web panel.
 - 🔄 **Updates from the menu.** The script is replaced atomically after validation. Panel releases are staged before switching, and a failed switch restores the previous files and SQLite snapshot.
 - 🛡️ **Fail2ban.** The bundled rules protect SSH and HTTP on port 80. The xpro web jails exclude port 443. Whitelist changes are synchronized with `ignoreip`.
-- 📊 **Fail2ban dashboard.** Ban statistics in an OLED Black style behind a secret path, with no extra open port.
+- 📊 **Fail2ban dashboard.** The OLED dashboard shows active bans by jail and ban history for the past 24 hours, 7 days and 30 days. Search for an IPv4 address, select its jail and confirm the unban. Ban timestamps appear when the Fail2ban database still has the record. The dashboard refreshes once a minute while the tab is visible.
 - 🌍 **GeoIP protection and whitelist.** The panel and dashboard are available from the allowed country or a trusted IPv4 address. VPN and subscriptions stay reachable from any country.
 - 🕵️ **Fallback to the website.** Separate loopback vhosts for the Reality target and TCP+TLS fallback, including Vision, serve only the decoy site.
 - 🚪 **Port 80, your choice.** Open mode redirects HTTP to HTTPS. Closed mode adds a temporary rule for HTTP-01, which the post-hook removes.
