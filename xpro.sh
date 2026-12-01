@@ -125,9 +125,7 @@ choose_lang() {
     say "    2) English"
     read -rp "  [1]: " c || input_closed
     case "$c" in 2) XLANG="en" ;; *) XLANG="ru" ;; esac
-    if [[ -f "$DASH_GEN" && -d "$DASH_ROOT/assets" ]]; then
-        dash_write_web_files && dash_write_generator && dash_localize && "$DASH_GEN" || return 1
-    fi
+    if [[ -f "$DASH_NGINX_CONF" && -f "$DASH_ROOT/index.html" ]]; then dash_localize || return 1; fi
     printf '%s\n' "$XLANG" > "$LANG_FILE"
 }
 
@@ -341,7 +339,7 @@ pick_inbound() {
 USED_PORTS=(); USED_SNI=()
 
 init_used() {
-    USED_PORTS=(22 80 443 "$WWW_PORT" "$TARGET_PORT" "$DASH_PORT" "$FB_H1_PORT" "$FB_H2_PORT")
+    USED_PORTS=(22 80 443 "$WWW_PORT" "$TARGET_PORT" "$DASH_PORT" 63035 "$FB_H1_PORT" "$FB_H2_PORT")
     USED_SNI=()
     [[ -n "${PANEL_PORT:-}" ]] && USED_PORTS+=("$PANEL_PORT")
     [[ -n "${SUB_PORT:-}"   ]] && USED_PORTS+=("$SUB_PORT")
@@ -2463,16 +2461,43 @@ dash_install() {
 
     dash_write_htpasswd -B || { msg_wrn "htpasswd не смог создать файл паролей." "htpasswd could not create the password file."; return 1; }
 
-    mkdir -p "${DASH_ROOT}/assets" "${DASH_ROOT}/api"
-    dash_write_web_files
-    dash_write_generator
-    dash_localize
+    dash_upgrade || return 1
+    [[ "$F2B_PATH" =~ ^[A-Za-z0-9]{8,}$ ]] || F2B_PATH=$(gen_random_string 12)
+}
 
+dash_upgrade() (
+    local digest=bf4a223524e40b77c304bec67e1222cf551f14880cf42c69dc046558e11c07b1
+    local asset="$DASH_ROOT/assets/echarts-5.6.0.min.js" tmp key
+    mkdir -p "$DASH_ROOT/assets" || return 1
+    tmp=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    if ! printf '%s  %s\n' "$digest" "$asset" | sha256sum --status -c -; then
+        curl --proto '=https' --proto-redir '=https' -fsSL --max-time 120 \
+            https://raw.githubusercontent.com/apache/echarts/5.6.0/dist/echarts.min.js -o "$tmp/echarts" &&
+            printf '%s  %s\n' "$digest" "$tmp/echarts" | sha256sum --status -c - &&
+            install -m 644 "$tmp/echarts" "$asset" || return 1
+    fi
+    dash_backend || return 1
+    key=$(sed -n 's/^XPRO_KEY=//p' /usr/local/lib/xpro-dashboard/key.env)
+    [[ "$key" =~ ^[a-f0-9]{64}$ ]] || return 1
+    local ready=n
+    for _ in {1..20}; do
+        if [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 http://127.0.0.1:63035/api/summary)" == 403 ]] &&
+           systemctl is-active --quiet xpro-dashboard; then ready=y; break; fi
+        sleep 0.25
+    done
+    [[ "$ready" == y ]] || return 1
+    if [[ -f "$DASH_NGINX_CONF" ]]; then cp -p "$DASH_NGINX_CONF" "$tmp/old" || return 1; fi
     # Внутренний сервер: только loopback, HTTP, без сертификатов
-    cat > "$DASH_NGINX_CONF" <<EOF
+    cat > "$tmp/nginx" <<EOF
 # Дашборд Fail2ban — создано xpro.sh.
 # Слушает ТОЛЬКО 127.0.0.1 по HTTP. Снаружи: https://<основной домен>/<секретный путь>/
 limit_req_zone \$binary_remote_addr zone=f2b_dash:1m rate=30r/m;
+map \$uri \$xpro_dash_cache {
+    default "no-cache, must-revalidate";
+    /assets/echarts-5.6.0.min.js "public, max-age=31536000, immutable";
+    ~^/api/ "no-store";
+}
 
 server {
     listen 127.0.0.1:${DASH_PORT};
@@ -2495,8 +2520,8 @@ server {
     add_header X-Content-Type-Options  "nosniff" always;
     add_header Referrer-Policy         "no-referrer" always;
     add_header X-Robots-Tag            "noindex, nofollow" always;
-    add_header Cache-Control           "no-store" always;
-    add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
+    add_header Cache-Control           \$xpro_dash_cache always;
+    add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; object-src 'none'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
 
     # Публичная часть: страница входа, стили, скрипт
     location / {
@@ -2511,7 +2536,12 @@ server {
         auth_basic_user_file ${DASH_HTPASSWD};
         # 403 вместо 401: форму входа рисует страница, а не серое окно браузера
         error_page 401 =403 @f2b_dash_denied;
-        try_files \$uri =404;
+        client_max_body_size 1k;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Xpro-Key "$key";
+        proxy_set_header Authorization "";
+        proxy_pass http://127.0.0.1:63035;
     }
     location @f2b_dash_denied {
         default_type application/json;
@@ -2521,25 +2551,29 @@ server {
 }
 EOF
 
-    # Генератор данных каждую минуту
-    printf 'SHELL=/bin/bash\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n* * * * * root %s >/dev/null 2>&1\n' \
-        "$DASH_GEN" > "$DASH_CRON"
-    chmod 644 "$DASH_CRON"
-    "$DASH_GEN" || msg_wrn "Первый запуск генератора завершился с ошибкой: проверьте ${DASH_GEN}" "The first run of the generator failed: check ${DASH_GEN}"
+    install -m 600 "$tmp/nginx" "$DASH_NGINX_CONF" || return 1
+    if ! nginx -t || { systemctl is-active --quiet nginx && ! systemctl reload nginx; }; then
+        if [[ -f "$tmp/old" ]]; then cp -p "$tmp/old" "$DASH_NGINX_CONF"; else rm -f "$DASH_NGINX_CONF"; fi
+        return 1
+    fi
+    dash_write_web_files || return 1
+    rm -f "$DASH_CRON" "$DASH_GEN" "$DASH_ROOT/api/data.html" || return 1
+    dash_revision > /usr/local/lib/xpro-dashboard/revision
+)
 
-    [[ "$F2B_PATH" =~ ^[A-Za-z0-9]{8,}$ ]] || F2B_PATH=$(gen_random_string 12)
-    msg_ok "Дашборд подготовлен (127.0.0.1:${DASH_PORT}, данные: ${DASH_ROOT}/api/data.html)." "Dashboard prepared (127.0.0.1:${DASH_PORT}, data: ${DASH_ROOT}/api/data.html)."
+dash_revision() {
+    declare -f dash_upgrade dash_backend dash_write_web_files dash_localize | sha256sum | cut -d' ' -f1
 }
 
 # Проверка после apply_nginx: вход с паролем; если nginx не понимает bcrypt — переходим на apr1
 dash_selftest() {
     local code cfg u="${DASH_USER//\\/\\\\}" p="${DASH_PASS//\\/\\\\}"
     cfg="user = \"${u//\"/\\\"}:${p//\"/\\\"}\""
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 -K - "http://127.0.0.1:${DASH_PORT}/api/data.html" <<<"$cfg")
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 -K - "http://127.0.0.1:${DASH_PORT}/api/summary" <<<"$cfg")
     if [[ "$code" == "500" ]]; then
         msg_wrn "Nginx не поддерживает bcrypt — пересоздаю файл паролей в формате apr1." "Nginx does not support bcrypt — recreating the password file in apr1 format."
         dash_write_htpasswd -m
-        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 -K - "http://127.0.0.1:${DASH_PORT}/api/data.html" <<<"$cfg")
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 -K - "http://127.0.0.1:${DASH_PORT}/api/summary" <<<"$cfg")
     fi
     if [[ "$code" == "200" ]]; then
         msg_ok "Дашборд отвечает, вход с логином и паролем работает." "The dashboard responds, login with the username and password works."
@@ -2553,65 +2587,15 @@ dash_selftest() {
 
 # Перевод дашборда на английский. Файлы дашборда пишутся на русском, а при английском
 # интерфейсе фразы заменяются по списку "русский|английский" (длинные фразы — раньше коротких).
-dash_localize() {
-    [[ $XLANG == en ]] || return 0
-    local p args=() pairs=(
-        'lang="ru"|lang="en"'
-        'Добро пожаловать!|Welcome!'
-        'Панель статистики Fail2ban|Fail2ban statistics panel'
-        'Для входа нужен включённый JavaScript.|JavaScript is required to sign in.'
-        'Введите имя пользователя и пароль|Enter the username and password'
-        'Неверное имя пользователя или пароль|Wrong username or password'
-        'Имя пользователя|Username'
-        'Сессия завершена: пароль был изменён. Войдите снова.|Session ended: the password was changed. Sign in again.'
-        'Данные ещё не сформированы. Подождите минуту и попробуйте снова.|Data is not ready yet. Wait a minute and try again.'
-        'Слишком много попыток. Подождите немного.|Too many attempts. Please wait a little.'
-        'Ошибка обновления: |Update error: '
-        'Ошибка сервера: |Server error: '
-        'Нет связи с сервером|No connection to the server'
-        'Проверка…|Checking…'
-        'Обновлено: |Updated: '
-        '>Пароль<|>Password<'
-        'Войти|Sign in'
-        'Обновить|Refresh'
-        'Выйти|Sign out'
-        'Защита от подбора паролей по SSH|Protection against SSH password guessing'
-        'Блокировка ботов и поиска уязвимостей|Blocks bots and vulnerability scanners'
-        'Защита от флуда и перебора путей|Protection against floods and path probing'
-        'Защита от подбора паролей на сайте|Protection against website password guessing'
-        'Джейл «|Jail «'
-        '» не найден или fail2ban не запущен.|» not found or fail2ban is not running.'
-        'Забаненных IP нет|No banned IPs'
-        'Забанено сейчас|Banned now'
-        'Банов всего|Total bans'
-        'Ошибок сейчас|Failures now'
-        'Ошибок всего|Total failures'
-        'Вывод fail2ban-client status|Output of fail2ban-client status'
-        'Джейлов активно|Active jails'
-        'Служба fail2ban|fail2ban service'
-        'Последние события|Recent events'
-        'Событий пока нет|No events yet'
-        'Восстановлен|Restored'
-        'Разбан|Unbanned'
-        '>Бан<|>Banned<'
-        'Не найден|Not found'
-        'Активен|Active'
-        'Работает|Running'
-        'Остановлена|Stopped'
-        '>Джейлы<|>Jails<'
-        '>Джейл<|>Jail<'
-        '>Время<|>Time<'
-        '>Действие<|>Action<'
-        '>IP-адрес<|>IP address<'
-        'аптайм|uptime'
-        'нагрузка|load'
-        'н/д|n/a'
-    )
-    for p in "${pairs[@]}"; do args+=(-e "s|${p%%|*}|${p#*|}|g"); done
-    sed -i "${args[@]}" "${DASH_ROOT}/index.html" "${DASH_ROOT}/assets/app.js" "$DASH_GEN"
+dash_remove_service() {
+    systemctl disable --now xpro-dashboard.service 2>/dev/null || true
+    rm -f /etc/systemd/system/xpro-dashboard.service
+    rm -rf /usr/local/lib/xpro-dashboard
+    systemctl daemon-reload
 }
 
 dash_remove_files() {
+    dash_remove_service
     rm -f "$DASH_NGINX_CONF" "$DASH_HTPASSWD" "$DASH_GEN" "$DASH_CRON" /run/f2b-dash.lock \
           /var/log/nginx/f2b-dash.access.log* /var/log/nginx/f2b-dash.error.log*
     rm -rf "$DASH_ROOT"
@@ -2619,435 +2603,239 @@ dash_remove_files() {
 }
 
 dash_write_web_files() {
-    # ---- index.html: публичная страница входа + пустой контейнер дашборда ----
-    cat > "${DASH_ROOT}/index.html" <<'EOF'
-<!DOCTYPE html>
-<html lang="ru">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex, nofollow">
-<meta name="referrer" content="no-referrer">
-<meta name="color-scheme" content="dark">
-<title>Fail2ban</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23000'/%3E%3Cpath d='M16 4 7 7.5v7c0 5.6 3.8 10.6 9 12 5.2-1.4 9-6.4 9-12v-7z' fill='%23052e16' stroke='%2300e676' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='m11.5 16 3 3 6-6.5' fill='none' stroke='%2300e676' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="assets/app.css">
-<script src="assets/app.js" defer></script>
-</head>
-<body>
-
-<main id="login-view" class="login-wrap">
-  <form id="login-form" class="login-card" method="post" novalidate>
-    <div class="logo" aria-hidden="true">
-      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3z"/><path d="m9 12 2 2 4-4"/></svg>
-    </div>
-    <h1>Добро пожаловать!</h1>
-    <p class="sub">Панель статистики Fail2ban</p>
-
-    <label for="username">Имя пользователя</label>
-    <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
-
-    <label for="password">Пароль</label>
-    <input id="password" name="password" type="password" autocomplete="current-password" required>
-
-    <p id="login-error" class="error" role="alert" hidden></p>
-    <button id="login-btn" class="btn-primary" type="submit">Войти</button>
-  </form>
-</main>
-
-<div id="app-view" hidden>
-  <header class="topbar">
-    <div class="brand">
-      <span id="svc-dot" class="dot"></span>
-      <div><h1>Fail2ban</h1><p id="host-line" class="muted">—</p></div>
-    </div>
-    <div class="top-actions">
-      <span id="updated" class="muted"></span>
-      <button id="refresh-btn" class="btn-ghost" type="button">Обновить</button>
-      <button id="logout-btn" class="btn-ghost" type="button">Выйти</button>
-    </div>
-  </header>
-  <main id="dashboard" class="container"></main>
-</div>
-
-<noscript><p class="noscript">Для входа нужен включённый JavaScript.</p></noscript>
-</body>
-</html>
-EOF
-
-    # ---- app.css: тёмная тема в стиле 3x-ui ----
-    cat > "${DASH_ROOT}/assets/app.css" <<'EOF'
-:root{
-  /* OLED Black: абсолютно чёрный фон, белый текст, только тонкие рамки без заливок */
-  --bg:#000000; --surface:#000000; --surface-2:transparent; --border:#262626;
-  --text:#ffffff; --muted:#8c8c8c; --accent:#ffffff; --accent-hover:#d9d9d9;
-  --ok:#00e676; --bad:#ff4d4f; --radius:8px;
-  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
-}
-*{box-sizing:border-box}
-html,body{margin:0;min-height:100%;background:var(--bg);color:var(--text);
-  font:14px/1.55 var(--mono);
-  -webkit-font-smoothing:antialiased}
-[hidden]{display:none!important}
-.muted{color:var(--muted)}
-.noscript{text-align:center;color:var(--muted);padding:24px}
-
-/* ---------- Вход ---------- */
-.login-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;
-  background:var(--bg)}
-.login-card{width:100%;max-width:380px;background:var(--surface);border:1px solid var(--border);
-  border-radius:var(--radius);padding:32px 28px}
-.logo{width:52px;height:52px;border-radius:var(--radius);background:transparent;border:1px solid var(--border);color:var(--text);
-  display:grid;place-items:center;margin:0 auto 16px}
-.login-card h1{margin:0;text-align:center;font-size:24px;font-weight:600}
-.login-card .sub{margin:6px 0 22px;text-align:center;color:var(--muted);font-size:14px}
-label{display:block;font-size:13px;color:var(--muted);margin:14px 0 6px}
-input{width:100%;padding:11px 14px;border-radius:10px;border:1px solid var(--border);background:var(--bg);
-  color:var(--text);font:inherit;outline:none;transition:border-color .15s,box-shadow .15s}
-input:focus{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
-.btn-primary{width:100%;margin-top:22px;padding:12px;border:0;border-radius:10px;background:var(--accent);
-  color:#000;font:inherit;font-weight:600;cursor:pointer;transition:background .15s}
-.btn-primary:hover{background:var(--accent-hover)}
-.btn-primary:disabled{opacity:.65;cursor:progress}
-.error{margin:14px 0 0;padding:10px 12px;border-radius:10px;background:transparent;border:1px solid var(--bad);color:var(--bad);font-size:14px}
-
-/* ---------- Шапка ---------- */
-.topbar{position:sticky;top:0;z-index:10;display:flex;align-items:center;justify-content:space-between;
-  gap:12px 16px;flex-wrap:wrap;padding:14px 24px;background:rgba(0,0,0,.92);
-  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
-.brand{display:flex;align-items:center;gap:12px}
-.brand h1{margin:0;font-size:18px;font-weight:600}
-.brand p{margin:0;font-size:13px}
-.dot{width:10px;height:10px;border-radius:50%;background:var(--muted);flex:none}
-.dot.ok{background:var(--ok)}
-.dot.bad{background:var(--bad)}
-.top-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px}
-.btn-ghost{padding:8px 14px;border-radius:9px;border:1px solid var(--border);background:var(--surface);
-  color:var(--text);font:inherit;font-size:14px;cursor:pointer;transition:border-color .15s}
-.btn-ghost:hover{border-color:var(--accent)}
-
-/* ---------- Контент ---------- */
-.container{max-width:1200px;margin:0 auto;padding:24px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}
-.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px}
-.card .label{font-size:13px;color:var(--muted)}
-.card .value{font-size:28px;font-weight:600;margin-top:4px;font-variant-numeric:tabular-nums}
-.card .value.small{font-size:20px;padding-top:6px}
-.value.ok{color:var(--ok)} .value.bad{color:var(--bad)} .value.accent{color:var(--accent)}
-.section-title{font-size:16px;font-weight:600;margin:28px 0 12px}
-.jails{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px}
-.jail{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:18px}
-.jail header{display:flex;align-items:center;justify-content:space-between;gap:10px}
-.jail h3{margin:0;font-size:16px;font-weight:600}
-.jail-desc{margin:3px 0 0;font-size:12.5px;color:var(--muted)}
-.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:14px 0}
-.metric{background:transparent;border:1px solid var(--border);border-radius:var(--radius);padding:10px 12px}
-.metric b{display:block;font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
-.metric span{font-size:12px;color:var(--muted)}
-.pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
-.pill.ok{background:transparent;border:1px solid var(--ok);color:var(--ok)}
-.pill.bad{background:transparent;border:1px solid var(--bad);color:var(--bad)}
-.pill.muted{background:transparent;border:1px solid var(--border);color:var(--muted)}
-.ips{display:flex;flex-wrap:wrap;gap:6px}
-.ip{font-family:var(--mono);font-size:13px;padding:3px 10px;border-radius:6px;background:transparent;border:1px solid var(--border);color:var(--text)}
-.empty{font-size:13px;color:var(--muted)}
-details{margin-top:12px}
-summary{cursor:pointer;color:var(--muted);font-size:13px;user-select:none}
-summary:hover{color:var(--text)}
-pre{margin:10px 0 0;padding:12px;background:var(--bg);border:1px solid var(--border);border-radius:10px;
-  overflow-x:auto;font:12.5px/1.5 var(--mono);color:#e6e6e6;white-space:pre-wrap;word-break:break-all}
-details.raw{margin-top:18px}
-.table-wrap{overflow-x:auto;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius)}
-table{width:100%;border-collapse:collapse;min-width:560px}
-th,td{text-align:left;padding:10px 16px;border-bottom:1px solid var(--border);font-size:14px;white-space:nowrap}
-th{color:var(--muted);font-weight:500;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
-tbody tr:last-child td{border-bottom:0}
-td.mono{font-family:var(--mono);font-size:13px}
-.foot{margin:24px 0 0;font-size:12px;color:var(--muted);text-align:center}
-
-@media (max-width:560px){
-  .container{padding:16px}
-  .topbar{padding:12px 16px}
-  .jails{grid-template-columns:1fr}
-  .metrics{grid-template-columns:repeat(2,1fr)}
-  .cards{grid-template-columns:repeat(2,1fr);gap:10px}
-  .card .value{font-size:24px}
-  .top-actions{width:100%}
-  #updated{flex:1 1 100%}
-}
-EOF
-
-    # ---- app.js: вход через fetch с заголовком Authorization ----
-    cat > "${DASH_ROOT}/assets/app.js" <<'EOF'
-(() => {
-  "use strict";
-
-  const DATA_URL = "api/data.html";
-  const REFRESH_MS = 60000;
-  let token = null;   // логин:пароль в Base64; хранится только в памяти вкладки
-  let timer = null;
-
-  const $ = (id) => document.getElementById(id);
-
-  // Base64 от UTF-8 строки (корректно и для не-латинских символов в пароле)
-  function b64(str) {
-    const bytes = new TextEncoder().encode(str);
-    let bin = "";
-    for (const b of bytes) bin += String.fromCharCode(b);
-    return btoa(bin);
-  }
-
-  function request(tok) {
-    return fetch(DATA_URL + "?t=" + Date.now(), {
-      headers: { "Authorization": "Basic " + tok },
-      cache: "no-store",
-      credentials: "omit"
-    });
-  }
-
-  function showError(msg) { const e = $("login-error"); e.textContent = msg; e.hidden = false; }
-  function hideError() { $("login-error").hidden = true; }
-
-  function setBusy(busy) {
-    const btn = $("login-btn");
-    btn.disabled = busy;
-    btn.textContent = busy ? "Проверка…" : "Войти";
-  }
-
-  function render(html) {
-    const box = $("dashboard");
-    // Запоминаем раскрытые блоки, чтобы автообновление их не сворачивало
-    const open = new Set([...box.querySelectorAll("details[open][data-key]")].map((d) => d.dataset.key));
-    box.innerHTML = html;
-    box.querySelectorAll("details[data-key]").forEach((d) => { if (open.has(d.dataset.key)) d.open = true; });
-
-    const root = box.querySelector(".data-root");
-    if (root) {
-      $("host-line").textContent = root.dataset.host || "";
-      $("updated").textContent = "Обновлено: " + (root.dataset.updated || "—");
-      $("svc-dot").className = "dot " + (root.dataset.service === "online" ? "ok" : "bad");
-    }
-  }
-
-  function showApp() {
-    $("login-view").hidden = true;
-    $("app-view").hidden = false;
-    clearInterval(timer);
-    timer = setInterval(refresh, REFRESH_MS);
-  }
-
-  function logout(message) {
-    token = null;
-    clearInterval(timer);
-    $("dashboard").innerHTML = "";
-    $("app-view").hidden = true;
-    $("login-view").hidden = false;
-    if (message) showError(message); else hideError();
-    $("password").value = "";
-    $("username").focus();
-  }
-
-  async function refresh() {
-    if (!token) return;
-    try {
-      const res = await request(token);
-      if (res.ok) {
-        render(await res.text());
-      } else if (res.status === 401 || res.status === 403) {
-        logout("Сессия завершена: пароль был изменён. Войдите снова.");
-      } else {
-        $("updated").textContent = "Ошибка обновления: " + res.status;
-      }
-    } catch (e) {
-      $("updated").textContent = "Нет связи с сервером…";
-    }
-  }
-
-  async function onLogin(ev) {
-    ev.preventDefault();
-    const user = $("username").value.trim();
-    const pass = $("password").value;
-    if (!user || !pass) { showError("Введите имя пользователя и пароль"); return; }
-
-    hideError();
-    setBusy(true);
-    const tok = b64(user + ":" + pass);
-    try {
-      const res = await request(tok);
-      if (res.ok) {
-        token = tok;
-        $("password").value = "";
-        render(await res.text());
-        showApp();
-      } else if (res.status === 401 || res.status === 403) {
-        showError("Неверное имя пользователя или пароль");
-      } else if (res.status === 404) {
-        showError("Данные ещё не сформированы. Подождите минуту и попробуйте снова.");
-      } else if (res.status === 429) {
-        showError("Слишком много попыток. Подождите немного.");
-      } else {
-        showError("Ошибка сервера: " + res.status);
-      }
-    } catch (e) {
-      showError("Нет связи с сервером");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  document.addEventListener("DOMContentLoaded", () => {
-    $("login-form").addEventListener("submit", onLogin);
-    $("logout-btn").addEventListener("click", () => logout());
-    $("refresh-btn").addEventListener("click", refresh);
-    $("username").focus();
-  });
-})();
-EOF
-    chmod 644 "${DASH_ROOT}/index.html" "${DASH_ROOT}/assets/app.css" "${DASH_ROOT}/assets/app.js"
+    cat > "$DASH_ROOT/index.html" <<'DASH_HTML' || return 1
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Fail2ban</title><link rel="stylesheet" href="./assets/style.css"><main><header><div><h1 id="title"></h1><p id="subtitle"></p></div><div id="actions" hidden><button id="logout"></button> <label><input id="auto" type="checkbox" checked> Auto · 30s</label> <button id="refresh"></button></div></header>
+<form id="login"><input id="user" autocomplete="username" required><input id="pass" type="password" autocomplete="current-password" required><button id="enter"></button></form>
+<section id="view" hidden><div id="kpis"></div><div class="charts"><article><div class="bar"><h2 id="activity"></h2><select id="period"></select></div><div class="chart" id="bars"></div></article><article><h2 id="distribution"></h2><div class="chart donut" id="pie"></div><table id="jails"></table></article></div><article><div class="bar"><h2 id="blocked"></h2><time id="stamp"></time></div><div class="filters"><input id="search"><select id="filter"></select></div><div class="scroll"><table id="rows"></table></div></article></section>
+<dialog id="modal"><h2 id="confirmTitle"></h2><dl id="detail"></dl><p id="warning"></p><button id="cancel"></button> <button id="confirm"></button></dialog><div id="toast" role="status" hidden></div></main><script src="./assets/echarts-5.6.0.min.js"></script><script src="./assets/app.js"></script></html>
+DASH_HTML
+    cat > "$DASH_ROOT/assets/style.css" <<'DASH_CSS' || return 1
+*{box-sizing:border-box}body{margin:0;background:#000;color:#ededf0;font:15px Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1800px;margin:auto;padding:clamp(16px,4vw,64px)}header,.bar,.filters{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{margin-bottom:28px}h1{font-size:clamp(32px,4vw,56px);letter-spacing:-.05em;margin:0}p,time,dt,th{color:#9999a5}h2{font-size:18px}button,input,select{background:#121216;color:inherit;border:1px solid #33333b;border-radius:7px;padding:9px;font:inherit;max-width:100%}button,select{cursor:pointer}article,#login,dialog{background:#09090b;border:1px solid #1e1e24;border-radius:12px;padding:18px;min-width:0}article:hover{border-color:#2e2e38}article,button{transition:all .22s cubic-bezier(.22,1,.36,1)}#login{display:grid;max-width:360px;gap:12px}[hidden]{display:none!important}#kpis,.charts{display:grid;gap:12px;margin-bottom:12px}#kpis{grid-template-columns:repeat(5,minmax(0,1fr))}.charts{grid-template-columns:1.6fr 1fr}.chart{height:250px}.donut{height:150px}b,time,td,dd{font-family:"JetBrains Mono",ui-monospace,monospace}b{display:block;font-size:26px;margin-top:12px}.ok{color:#52d69c}.bad{color:#ff737f}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:9px 5px;border-bottom:1px solid #1e1e24}.filters{justify-content:flex-start;margin:14px 0}dialog{color:inherit;max-width:min(420px,90vw)}dialog::backdrop{background:#000b}dd{margin:4px 0 12px}#confirm{background:#244fa9}#toast{position:fixed;bottom:20px;right:20px;background:#102019;border:1px solid #36624c;padding:14px;border-radius:8px}.busy:before{content:"";display:inline-block;width:12px;height:12px;border:2px solid #888;border-top-color:transparent;border-radius:50%;animation:spin .7s linear infinite;margin-right:6px}.loading b{background:#202027;color:transparent;animation:pulse 1s alternate infinite}@keyframes pulse{to{opacity:.35}}@keyframes spin{to{transform:rotate(360deg)}}@media(max-width:800px){#kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.charts{grid-template-columns:1fr}#kpis article:first-child{grid-column:span 2}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+DASH_CSS
+    cat > "$DASH_ROOT/assets/app.js" <<'DASH_JS' || return 1
+'use strict';
+const $=id=>document.getElementById(id), t=(ru,en)=>document.documentElement.lang==='en'?en:ru;
+const labels=[t('Служба','Service'),t('Активные джейлы','Active jails'),t('Сейчас заблокировано','Currently banned'),t('Всего зарегистрировано','Service total'),t('Баны за 24 часа','Bans in 24 hours')];
+const cols=['IP',t('Джейл','Jail'),t('Бан','Banned at'),t('Попытки','Attempts'),t('Действие','Action')];
+function node(tag,text){const n=document.createElement(tag);n.textContent=text;return n}
+function button(text,click){const b=node('button',text);b.onclick=click;return b}
+function option(name,value){return new Option(name,value)}
+const texts={title:t('Безопасность','Security'),subtitle:t('Fail2ban и управление блокировками','Fail2ban and ban management'),refresh:t('Обновить','Refresh'),enter:t('Войти','Sign in'),activity:t('Активность банов','Ban activity'),distribution:t('Распределение по джейлам','Bans by jail'),blocked:t('Заблокированные IP','Blocked IPs'),confirmTitle:t('Разбанить IP?','Unban IP?'),warning:t('Доступ с этого IP в выбранном джейле будет немедленно восстановлен.','This jail will immediately restore access for this IP.'),cancel:t('Отмена','Cancel'),confirm:t('Да, разбанить','Yes, unban')};
+for(const [id,value] of Object.entries(texts))$(id).textContent=value;
+$('user').placeholder=t('Логин','Username');$('pass').placeholder=t('Пароль','Password');$('search').placeholder=t('Поиск по IP','Search IP');
+$('period').append(option(t('24 часа','24 hours'),24),option(t('7 дней','7 days'),168),option(t('30 дней','30 days'),720));
+let auth='',data=null,charts,chosen,busy=false,timer;
+const date=s=>s==null?'—':new Date(s*1000).toLocaleString(document.documentElement.lang);
+function notify(message,error=false){const n=$('toast');clearTimeout(timer);n.textContent=message;n.className=error?'bad':'ok';n.hidden=false;timer=setTimeout(()=>n.hidden=true,4500)}
+async function request(path,body){const headers={Authorization:'Basic '+auth};if(body)Object.assign(headers,{'Content-Type':'application/json','X-Requested-With':'XMLHttpRequest'});const r=await fetch('./api/'+path,{method:body?'POST':'GET',headers,body:body&&JSON.stringify(body),cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);return r.json()}
+function row(table,items,tag='td'){const tr=table.insertRow();for(const item of items){const cell=document.createElement(tag);if(item instanceof Node)cell.append(item);else cell.textContent=item;tr.append(cell)}return tr}
+function filter(j){$('filter').value=j;table()}
+function table(){const out=$('rows');out.replaceChildren();row(out,cols,'th');for(const ban of data.bans){const [ip,j,stamp,n]=ban;if(!ip.includes($('search').value)||($('filter').value&&$('filter').value!==j))continue;row(out,[button(ip,()=>navigator.clipboard.writeText(ip).then(()=>notify(t('IP скопирован','IP copied')))),j,date(stamp),n??'—',button(t('Разбанить','Unban'),()=>{chosen=ban;$('detail').replaceChildren();[ip,j,date(stamp),n??'—'].forEach((v,i)=>$('detail').append(node('dt',cols[i]),node('dd',v)));$('modal').showModal()})])}}
+function graph(){if(!data)return;const n=Number($('period').value),step=n===24?1:24,values=[],names=[];if(data.hours){const h=data.hours.slice(-n);for(let i=0;i<n;i+=step){values.push(h.slice(i,i+step).reduce((a,b)=>a+b,0));names.push(date((Math.floor(data.now/3600)-n+1+i)*3600))}}
+const tip={trigger:'axis',renderMode:'richText',backgroundColor:'#17171c',textStyle:{color:'#eee'},axisPointer:{type:'cross'}};
+charts[0].setOption({tooltip:tip,grid:{left:40,right:18,bottom:40},xAxis:{type:'category',data:names},yAxis:{type:'value',minInterval:1,splitLine:{lineStyle:{color:'#202026'}}},series:[{type:'bar',data:values,itemStyle:{color:'#3b82f6'}}]});
+charts[1].setOption({tooltip:{renderMode:'richText'},series:[{type:'pie',radius:['52%','80%'],label:{show:false},data:data.jails.map(j=>({name:j.name,value:j.current}))}]})}
+function skeleton(){const k=$('kpis');k.replaceChildren();for(const l of labels){const a=node('article',l);a.append(node('b','—'));k.append(a)}}
+async function refresh(){if(busy)return;busy=true;$('refresh').classList.add('busy');try{data=await request('summary');$('login').hidden=true;$('view').hidden=false;$('actions').hidden=false;if(!charts){charts=['bars','pie'].map(id=>echarts.init($(id)));charts[1].on('click',e=>filter(e.name));window.addEventListener('resize',()=>charts.forEach(c=>c.resize()))}
+const js=data.jails,total=key=>js.reduce((n,j)=>n+j[key],0);const vals=[data.online?t('Работает','Running'):t('Остановлена','Stopped'),js.length,total('current'),total('total'),data.count??'—'];$('kpis').querySelectorAll('b').forEach((b,i)=>{b.textContent=vals[i];b.className=i?'':data.online?'ok':'bad'});
+const sel=$('filter'),old=sel.value;sel.replaceChildren(option(t('Все джейлы','All jails'),''));const jt=$('jails');jt.replaceChildren();row(jt,[cols[1],t('Сейчас','Current'),t('Счётчик службы','Service total')],'th');for(const j of js){sel.add(option(j.name,j.name));row(jt,[button(j.name,()=>filter(j.name)),j.current,j.total])}sel.value=js.some(j=>j.name===old)?old:'';$('stamp').textContent=date(data.now);graph();table()
+}catch(e){notify(e.message,true);if(!$('login').hidden)$('view').hidden=true}finally{busy=false;$('view').classList.remove('loading');$('refresh').classList.remove('busy')}}
+$('login').onsubmit=e=>{e.preventDefault();auth=btoa(Array.from(new TextEncoder().encode($('user').value+':'+$('pass').value),b=>String.fromCharCode(b)).join(''));$('pass').value='';skeleton();$('view').hidden=false;$('view').classList.add('loading');refresh()};
+$('period').onchange=graph;$('filter').onchange=table;$('search').oninput=table;$('refresh').onclick=refresh;setInterval(()=>{if(data&&$('auto').checked&&!document.hidden)refresh()},30000);
+$('cancel').onclick=()=>$('modal').close();$('modal').onclick=e=>{if(e.target===$('modal')&&!$('confirm').disabled)$('modal').close()};$('modal').oncancel=e=>{if($('confirm').disabled)e.preventDefault()};
+$('confirm').onclick=async()=>{const [ip,jail]=chosen;const b=$('confirm');b.disabled=true;$('cancel').disabled=true;b.classList.add('busy');try{await request('unban',{ip,jail});$('modal').close();notify(t('IP '+ip+' разбанен в '+jail,'Unbanned '+ip+' in '+jail));while(busy)await new Promise(r=>setTimeout(r,50));await refresh()}catch(e){notify(e.message,true)}finally{b.disabled=false;$('cancel').disabled=false;b.classList.remove('busy')}};
+$('logout').textContent=t('Выйти','Sign out');$('logout').onclick=()=>location.reload();
+DASH_JS
+    chmod 644 "$DASH_ROOT/index.html" "$DASH_ROOT/assets/"{style.css,app.js} || return 1
+    dash_localize
 }
 
-# Генератор данных: cron каждую минуту собирает статистику в api/data.html
-dash_write_generator() {
-    cat > "$DASH_GEN" <<'GEN_EOF'
-#!/usr/bin/env bash
-# f2b-dash.sh — собирает статистику Fail2ban в HTML-фрагмент api/data.html.
-# Запускается cron'ом каждую минуту от root. Создано xpro.sh.
-set -uo pipefail
-set -f    # без glob-подстановки при разборе списков IP
-export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+dash_backend() {
+    local dir=/usr/local/lib/xpro-dashboard
+    install -d -m 755 "$dir" || return 1
+    cat > "$dir/api.py" <<'DASH_PY' || return 1
+import collections
+import hmac
+import ipaddress
+import json
+import logging
+import os
+import re
+import sqlite3
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
-WEB_ROOT="/var/www/f2b"
-JAILS=(sshd nginx-scanners nginx-4xx-flood)
-F2B_LOG="/var/log/fail2ban.log"
-EVENTS_MAX=30
+DATABASE = 'file:/var/lib/fail2ban/fail2ban.sqlite3?mode=ro'
+LIMIT = threading.Lock()
+REQUESTS = collections.deque()
 
-OUT_DIR="${WEB_ROOT}/api"
-OUT_FILE="${OUT_DIR}/data.html"
+def client(*args):
+    return subprocess.run(['fail2ban-client', *args], shell=False, capture_output=True,
+                          text=True, timeout=5, check=True).stdout
 
-exec 9>/run/f2b-dash.lock
-flock -n 9 || exit 0
-mkdir -p "$OUT_DIR"
+def field(output, name):
+    match = re.search(re.escape(name) + r':[ \t]*(.*)$', output, re.M)
+    return match.group(1).strip() if match else ''
 
-esc()   { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
-field() { sed -nE "s/.*$2:[[:space:]]*//p" <<<"$1" | head -n1; }
-num()   { if [[ "$1" =~ ^[0-9]+$ ]]; then echo "$1"; else echo 0; fi; }
+def jails():
+    return [j for j in map(str.strip, field(client('status'), 'Jail list').split(','))
+            if re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', j)]
 
-HOST="$(hostname -f 2>/dev/null || hostname)"
-NOW="$(date '+%d.%m.%Y %H:%M:%S')"
-UPTIME="$(uptime -p 2>/dev/null | sed 's/^up //')"
-LOADAVG="$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
-F2B_VER="$(fail2ban-client --version 2>/dev/null | head -n1)"
+def history(now, active, database=DATABASE):
+    hours = [0] * 720
+    details = {}
+    try:
+        db = sqlite3.connect(database, uri=True, timeout=1)
+        try:
+            start = (now // 3600 - 719) * 3600
+            count = 0
+            for stamp, in db.execute('SELECT timeofban FROM bans WHERE timeofban BETWEEN ? AND ?', (start, now)):
+                hours[(stamp-start)//3600] += 1
+            count = db.execute('SELECT count(*) FROM bans WHERE timeofban > ? AND timeofban <= ?', (now-86400, now)).fetchone()[0]
+            for jail, ip in active:
+                row = db.execute('SELECT timeofban,data FROM bans WHERE jail=? AND ip=? ORDER BY timeofban DESC LIMIT 1', (jail,ip)).fetchone()
+                if row:
+                    try:
+                        attempts = json.loads(row[1]).get('failures')
+                    except (ValueError, TypeError, AttributeError):
+                        attempts = None
+                    details[jail, ip] = (row[0], attempts if type(attempts) is int else None)
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return None, None, {}
+    return hours, count, details
 
-if fail2ban-client ping >/dev/null 2>&1; then
-    SVC="online";  SVC_HTML='<div class="value small ok">Работает</div>'
-else
-    SVC="offline"; SVC_HTML='<div class="value small bad">Остановлена</div>'
-fi
-GLOBAL_STATUS="$(fail2ban-client status 2>&1)"
+def summary():
+    now = int(time.time())
+    online = True
+    stats, active = [], []
+    try:
+        for jail in jails():
+            output = client('status', jail)
+            ips = field(output, 'Banned IP list').split()
+            active.extend((jail, ip) for ip in ips if ipaddress.ip_address(ip).version == 4)
+            stats.append(dict(name=jail, current=int(field(output,'Currently banned')), total=int(field(output,'Total banned'))))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        online, stats, active = False, [], []
+    hours, count, details = history(now, active)
+    return dict(now=now, online=online, jails=stats, hours=hours, count=count,
+                bans=[(ip,j,*details.get((j,ip),(None,None))) for j,ip in active])
 
-# ---------------------------- Джейлы ----------------------------------------
-sum_cur=0; sum_total=0; sum_failed=0; jails_up=0
-JAIL_HTML=""
-for j in "${JAILS[@]}"; do
-    if out="$(fail2ban-client status "$j" 2>&1)"; then
-        jails_up=$((jails_up + 1))
-        cf="$(num "$(field "$out" 'Currently failed')")"
-        tf="$(num "$(field "$out" 'Total failed')")"
-        cb="$(num "$(field "$out" 'Currently banned')")"
-        tb="$(num "$(field "$out" 'Total banned')")"
-        ips="$(field "$out" 'Banned IP list')"
-        pill='<span class="pill ok">Активен</span>'
-        sum_cur=$((sum_cur + cb)); sum_total=$((sum_total + tb)); sum_failed=$((sum_failed + cf))
-    else
-        cf=0; tf=0; cb=0; tb=0; ips=""
-        pill='<span class="pill bad">Не найден</span>'
-        out="Джейл «${j}» не найден или fail2ban не запущен.
-${out}"
+def target(body, names):
+    if not isinstance(body, dict) or set(body) != {'ip','jail'} or not isinstance(body['ip'],str):
+        raise ValueError()
+    ip = ipaddress.IPv4Address(body['ip'])
+    if body['jail'] not in names:
+        raise ValueError()
+    return body['jail'], str(ip)
+
+def allowed(now):
+    with LIMIT:
+        while REQUESTS and REQUESTS[0] <= now-60:
+            REQUESTS.popleft()
+        if len(REQUESTS) >= 20:
+            return False
+        REQUESTS.append(now)
+        return True
+
+class API(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(8)
+
+    def reply(self, status, value):
+        data = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header('Content-Type','application/json')
+        self.send_header('Cache-Control','no-store')
+        self.send_header('Content-Length',str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def trusted(self):
+        return hmac.compare_digest(self.headers.get('X-Xpro-Key','').encode(), os.environ['XPRO_KEY'].encode())
+
+    def do_GET(self):
+        if not self.trusted():
+            return self.reply(403,{})
+        if self.path != '/api/summary':
+            return self.reply(404,{})
+        self.reply(200,summary())
+
+    def do_POST(self):
+        status, ip, jail = 403, None, None
+        try:
+            if not self.trusted():
+                return
+            if self.path != '/api/unban':
+                status = 404
+                return
+            if self.headers.get_content_type() != 'application/json' or self.headers.get('X-Requested-With') != 'XMLHttpRequest':
+                return
+            for name in ('Origin','Referer'):
+                if name in self.headers:
+                    url = urlsplit(self.headers[name])
+                    if url.scheme != 'https' or url.netloc != self.headers.get('Host'):
+                        return
+            if not allowed(time.monotonic()):
+                status = 429
+                return
+            size = int(self.headers.get('Content-Length','0'))
+            if not 0 < size <= 1024:
+                status = 400
+                return
+            jail, ip = target(json.loads(self.rfile.read(size)), jails())
+            status = 200 if client('set', jail, 'unbanip', ip).strip() == '1' else 409
+        except (ValueError, TypeError):
+            status = 400
+        except (OSError,subprocess.SubprocessError):
+            status = 503
+        finally:
+            logging.warning('unban %s',json.dumps(dict(timestamp=int(time.time()),admin=self.headers.get('X-Real-IP'),ip=ip,jail=jail,status=status)))
+            self.reply(status,{'ok':status==200})
+
+if __name__ == '__main__':
+    ThreadingHTTPServer(('127.0.0.1',63035),API).serve_forever()
+DASH_PY
+    if [[ ! -s "$dir/key.env" ]]; then
+        local secret
+        secret=$(openssl rand -hex 32) || return 1
+        (umask 077; printf 'XPRO_KEY=%s\n' "$secret" > "$dir/key.env") || return 1
     fi
+    cat > /etc/systemd/system/xpro-dashboard.service <<'UNIT' || return 1
+[Unit]
+Description=xpro Fail2ban dashboard API
+After=network.target fail2ban.service
 
-    chips=""
-    for ip in $ips; do chips+="<span class=\"ip\">$(esc <<<"$ip")</span>"; done
-    if [[ -z "$chips" ]]; then chips='<span class="empty">Забаненных IP нет</span>'; fi
+[Service]
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/xpro-dashboard/api.py
+EnvironmentFile=/usr/local/lib/xpro-dashboard/key.env
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+CapabilityBoundingSet=
+UMask=0077
 
-    # Пояснение под названием джейла: за что он отвечает
-    case "$j" in
-        sshd)            desc="Защита от подбора паролей по SSH" ;;
-        nginx-scanners)  desc="Блокировка ботов и поиска уязвимостей" ;;
-        nginx-4xx-flood) desc="Защита от флуда и перебора путей" ;;
-        nginx-http-auth) desc="Защита от подбора паролей на сайте" ;;
-        *)               desc="" ;;
-    esac
-
-    J="$(esc <<<"$j")"
-    JAIL_HTML+="
-    <article class=\"jail\">
-      <header><div><h3>${J}</h3><p class=\"jail-desc\">${desc}</p></div>${pill}</header>
-      <div class=\"metrics\">
-        <div class=\"metric\"><b>${cb}</b><span>Забанено сейчас</span></div>
-        <div class=\"metric\"><b>${tb}</b><span>Банов всего</span></div>
-        <div class=\"metric\"><b>${cf}</b><span>Ошибок сейчас</span></div>
-        <div class=\"metric\"><b>${tf}</b><span>Ошибок всего</span></div>
-      </div>
-      <div class=\"ips\">${chips}</div>
-      <details data-key=\"jail-${J}\"><summary>Вывод fail2ban-client status ${J}</summary><pre>$(esc <<<"$out")</pre></details>
-    </article>"
-done
-
-# ---------------------- Последние события из лога ---------------------------
-EV_HTML=""
-if [[ -r "$F2B_LOG" ]]; then
-    while IFS='|' read -r ts jail act ip; do
-        case "$act" in
-            Unban)         label='<span class="pill muted">Разбан</span>' ;;
-            "Restore Ban") label='<span class="pill bad">Восстановлен</span>' ;;
-            *)             label='<span class="pill bad">Бан</span>' ;;
-        esac
-        EV_HTML+="<tr><td>$(esc <<<"$ts")</td><td>$(esc <<<"$jail")</td><td>${label}</td><td class=\"mono\">$(esc <<<"$ip")</td></tr>"
-    done < <(grep -hE 'NOTICE +\[[^]]+\] (Restore Ban|Ban|Unban) ' "$F2B_LOG" 2>/dev/null \
-             | tail -n "$EVENTS_MAX" | tac \
-             | sed -nE 's/^([0-9]{4})-([0-9]{2})-([0-9]{2}) ([0-9:]+),[0-9]+ .*NOTICE +\[([^]]+)\] (Restore Ban|Ban|Unban) ([^ ]+).*/\3.\2.\1 \4|\5|\6|\7/p')
-fi
-if [[ -z "$EV_HTML" ]]; then
-    EV_HTML='<tr><td colspan="4" class="empty">Событий пока нет</td></tr>'
-fi
-
-# ---------------------------- HTML-фрагмент ---------------------------------
-tmp="$(mktemp "${OUT_DIR}/.data.XXXXXX")" || exit 1
-trap 'rm -f "$tmp"' EXIT
-
-H="$(esc <<<"$HOST")"
-cat >"$tmp" <<HTML
-<div class="data-root" data-host="${H}" data-updated="$(esc <<<"$NOW")" data-service="${SVC}">
-  <div class="cards">
-    <div class="card"><div class="label">Служба fail2ban</div>${SVC_HTML}</div>
-    <div class="card"><div class="label">Джейлов активно</div><div class="value">${jails_up}/${#JAILS[@]}</div></div>
-    <div class="card"><div class="label">Забанено сейчас</div><div class="value accent">${sum_cur}</div></div>
-    <div class="card"><div class="label">Банов всего</div><div class="value">${sum_total}</div></div>
-    <div class="card"><div class="label">Ошибок сейчас</div><div class="value">${sum_failed}</div></div>
-  </div>
-
-  <h2 class="section-title">Джейлы</h2>
-  <div class="jails">${JAIL_HTML}
-  </div>
-
-  <h2 class="section-title">Последние события</h2>
-  <div class="table-wrap"><table>
-    <thead><tr><th>Время</th><th>Джейл</th><th>Действие</th><th>IP-адрес</th></tr></thead>
-    <tbody>${EV_HTML}</tbody>
-  </table></div>
-
-  <details class="raw" data-key="global"><summary>Вывод fail2ban-client status</summary><pre>$(esc <<<"$GLOBAL_STATUS")</pre></details>
-  <p class="foot">${H} · аптайм: $(esc <<<"${UPTIME:-н/д}") · нагрузка: $(esc <<<"${LOADAVG:-н/д}") · $(esc <<<"${F2B_VER:-fail2ban}")</p>
-</div>
-HTML
-
-chown root:www-data "$tmp" && chmod 640 "$tmp" && mv -fT "$tmp" "$OUT_FILE" || exit 1     # атомарная замена: страница никогда не получит половину файла
-trap - EXIT
-GEN_EOF
-    chmod 755 "$DASH_GEN"
+[Install]
+WantedBy=multi-user.target
+UNIT
+    systemctl daemon-reload && systemctl enable xpro-dashboard.service &&
+        systemctl restart xpro-dashboard.service || return 1
 }
 
-# ─── Меню [4]: Fail2ban и дашборд ────────────────────────────────────────────
+dash_localize() {
+    sed -i -E "s/<html lang=\"(ru|en)\">/<html lang=\"$XLANG\">/" "$DASH_ROOT/index.html"
+}
+
 f2b_status() {
     if command -v fail2ban-client >/dev/null 2>&1 && fail2ban-client ping >/dev/null 2>&1; then
         say "  Fail2ban: ${ESC}[1;32mработает${ESC}[0m ($(fail2ban-client status 2>/dev/null | sed -nE 's/.*Jail list:[[:space:]]*//p'))" "  Fail2ban: ${ESC}[1;32mrunning${ESC}[0m ($(fail2ban-client status 2>/dev/null | sed -nE 's/.*Jail list:[[:space:]]*//p'))"
@@ -3192,7 +2980,7 @@ collect_install_settings() {
 
     # Внутренние порты и секретные пути: наружу видны только https://домен/путь/
     # Старая база (если есть) будет удалена, поэтому её порты и SNI занятыми не считаем
-    USED_PORTS=(22 80 443 "$WWW_PORT" "$TARGET_PORT" "$DASH_PORT" "$FB_H1_PORT" "$FB_H2_PORT"); USED_SNI=()
+    USED_PORTS=(22 80 443 "$WWW_PORT" "$TARGET_PORT" "$DASH_PORT" 63035 "$FB_H1_PORT" "$FB_H2_PORT"); USED_SNI=()
     PORT80_MODE="open"
     F2B_PATH=""; GEOIP_ENABLED="n"
     PANEL_PORT=$(gen_free_port); USED_PORTS+=("$PANEL_PORT")
@@ -4178,6 +3966,7 @@ action_uninstall() {
     systemctl stop fail2ban 2>/dev/null || true
     apt-get purge -y fail2ban >/dev/null 2>&1 || true
     rm -rf /etc/fail2ban "$DASH_ROOT"
+    dash_remove_service
     rm -f "$DASH_GEN" "$DASH_CRON" "$GEOIP_UPDATER" "$GEOIP_CRON" "$GEOIP_DB" /run/f2b-dash.lock
 
     # Шифрованный DNS: возвращаем прежние настройки, пока копия resolv.conf ещё лежит в папке состояния
@@ -5105,12 +4894,8 @@ if [[ -f "$GEOIP_UPDATER" ]] && ! grep -Fq 'get_with_prefix_len' "$GEOIP_UPDATER
     write_geoip_updater || die "Ошибка обновления GeoIP cron." "Failed to update GeoIP cron."
 fi
 load_lang || choose_lang       # язык спрашивается один раз, при первом запуске
-if [[ -f "$DASH_GEN" ]] && ! grep -Fq 'chmod 640 "$tmp"' "$DASH_GEN"; then
-    dash_write_web_files && dash_write_generator && dash_localize || exit 1
-    if [[ -f "$DASH_ROOT/api/data.html" ]]; then
-        chown root:www-data "$DASH_ROOT/api/data.html" && chmod 640 "$DASH_ROOT/api/data.html" || exit 1
-    fi
-    "$DASH_GEN" || exit 1
+if [[ -f "$DASH_NGINX_CONF" && -f "$DASH_HTPASSWD" && "$(cat /usr/local/lib/xpro-dashboard/revision 2>/dev/null)" != "$(dash_revision)" ]]; then
+    dash_upgrade || die "Ошибка обновления дашборда." "Dashboard upgrade failed."
 fi
 install_xpro
 if [[ -f "$STATE_FILE" && ! -f "$STATE_DIR/acme-wave2-ready" ]]; then
