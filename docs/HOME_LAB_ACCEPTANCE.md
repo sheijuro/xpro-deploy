@@ -70,16 +70,24 @@ getent ahostsv4 "$LAB_DOMAIN"
 
 ## 3. Автоматические проверки
 
-Первичный результат — GitHub Actions `xpro checks` для ветки и коммита кандидата. Сохраните ссылку и итог запуска. Для локального повтора используйте **отдельный одноразовый Debian-клон**. Установка тестовых пакетов может запустить Nginx и меняет базовое состояние VM чистой установки.
+Первичный результат — GitHub Actions `xpro checks` для ветки и коммита кандидата. Сохраните ссылку и итог запуска. Для локального повтора используйте **отдельный одноразовый Debian-клон**. Установка тестовых пакетов может запустить Nginx и меняет базовое состояние VM чистой установки. На x86-64 команда ниже использует тот же ShellCheck 0.11.0, что и CI, с проверкой SHA-256. [ShellCheck 0.11.0](https://github.com/koalaman/shellcheck/releases/tag/v0.11.0)
 
 ~~~bash
 sudo apt-get update
-sudo apt-get install -y nginx apache2-utils shellcheck sqlite3 jq python3 curl util-linux
+sudo apt-get install -y nginx apache2-utils sqlite3 jq python3 curl util-linux xz-utils
 (
   set -e
   cd "$HOME/xpro-acceptance/candidate"
+  tools="$HOME/xpro-acceptance/tools"
+  mkdir -p "$tools"
+  archive="$tools/shellcheck-v0.11.0.tar.xz"
+  curl --proto '=https' --proto-redir '=https' -fsSL --max-time 60 \
+    https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz \
+    -o "$archive"
+  printf '%s  %s\n' 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198 "$archive" | sha256sum -c
+  tar -xJf "$archive" -C "$tools" shellcheck-v0.11.0/shellcheck
   bash -n xpro.sh
-  shellcheck --severity=warning xpro.sh
+  "$tools/shellcheck-v0.11.0/shellcheck" --severity=warning xpro.sh
   python3 -B -m unittest discover -v -s tests
   python3 -B tests/transport_smoke.py
   python3 -B tests/cli_smoke.py

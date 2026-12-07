@@ -11,7 +11,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bash -n xpro.sh
-      - run: sudo apt-get update && sudo apt-get install -y nginx apache2-utils shellcheck sqlite3
+      - run: sudo apt-get update && sudo apt-get install -y nginx apache2-utils sqlite3
       - run: python3 -B -m unittest discover -s tests
       - run: |
           python3 -m venv "$RUNNER_TEMP/venv"
@@ -24,4 +24,11 @@ jobs:
       - run: sudo python3 -B tests/linux_gateway.py
       - run: sudo python3 -B tests/linux_socket_lifecycle.py
       - name: ShellCheck warnings and errors
-        run: shellcheck --severity=warning xpro.sh
+        run: |
+          archive="$RUNNER_TEMP/shellcheck-v0.11.0.tar.xz"
+          curl --proto '=https' --proto-redir '=https' -fsSL --max-time 60 \
+            https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz \
+            -o "$archive"
+          printf '%s  %s\n' 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198 "$archive" | sha256sum --check
+          tar -xJf "$archive" -C "$RUNNER_TEMP" shellcheck-v0.11.0/shellcheck
+          "$RUNNER_TEMP/shellcheck-v0.11.0/shellcheck" --severity=warning xpro.sh
