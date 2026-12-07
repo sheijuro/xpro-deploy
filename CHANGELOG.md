@@ -16,7 +16,7 @@
 - SQLite snapshot rotation keeps the latest routine backup. Copies of WAL-mode databases are normalized before rotation, and unexpected snapshot contents are retained for review.
 - Dashboard uses a responsive OLED layout with reduced-motion support. CLI shows listeners and UFW rules separately.
 
-See [release notes in Russian](RELEASE.md), [release notes in English](RELEASE.en.md), and the [acceptance matrix](SERVER_TEST.md). Earlier published entries are available in [GitHub Releases](https://github.com/sheijuro/xpro-deploy/releases).
+See the [published v1.7.0 release notes](https://github.com/sheijuro/xpro-deploy/releases/tag/v1.7.0) and the [acceptance matrix](docs/SERVER_TEST.md). Earlier releases are listed on [GitHub Releases](https://github.com/sheijuro/xpro-deploy/releases).
 
 ## Repository documentation
 

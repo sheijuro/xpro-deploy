@@ -8,7 +8,7 @@ Include the xpro version or commit, operating system, affected component version
 
 Keep credentials, tokens, subscription URLs, private keys, client identifiers, client IPs, database files, and raw configuration out of the report. Keep exploit details private while the maintainer assesses the report and coordinates disclosure. For a dependency issue, use the upstream project's reporting channel and describe its relevance to xpro privately.
 
-The [audit](AUDIT.md) records the current security scope and known limitations. Fixes and compatibility notes appear in [Releases](https://github.com/sheijuro/xpro-deploy/releases) when published.
+The [audit](docs/AUDIT.md) records the current security scope and known limitations. Fixes and compatibility notes appear in [Releases](https://github.com/sheijuro/xpro-deploy/releases) when published.
 
 ## Сообщение об уязвимости
 
@@ -16,4 +16,4 @@ The [audit](AUDIT.md) records the current security scope and known limitations. 
 
 Укажите версию или коммит xpro, ОС, версии затронутых компонентов, режим доступа, предпосылки, возможные последствия и минимальный безопасный пример. Описывайте результаты со стенда, которым вы владеете или имеете право управлять. Перед отправкой обезличьте журналы и скриншоты.
 
-Исключите пароли, токены, ссылки подписок, приватные ключи, идентификаторы и адреса клиентов, базы и сырые конфиги. До согласования раскрытия сохраняйте детали в приватном канале. Об уязвимостях зависимостей сообщайте по правилам соответствующих проектов. Область проверок xpro описана в [аудите](AUDIT.md).
+Исключите пароли, токены, ссылки подписок, приватные ключи, идентификаторы и адреса клиентов, базы и сырые конфиги. До согласования раскрытия сохраняйте детали в приватном канале. Об уязвимостях зависимостей сообщайте по правилам соответствующих проектов. Область проверок xpro описана в [аудите](docs/AUDIT.md).

@@ -56,7 +56,7 @@ XHTTP is a transport. Compatibility depends on Xray-core, client versions, confi
 - **Dashboard.** New passwords use bcrypt. Server-side sessions expire, and sign-in is rate-limited. The HTTP process runs without root privileges, while the privileged handler performs a fixed set of Fail2ban operations.
 - **Updates.** xpro verifies 3x-ui archives and keeps a local snapshot for rollback. Use a VPS snapshot for whole-system recovery.
 
-See the [audit](AUDIT.md) for security boundaries and [SECURITY.md](SECURITY.md) for private vulnerability reporting.
+See the [audit](docs/AUDIT.md) for security boundaries and [SECURITY.md](SECURITY.md) for private vulnerability reporting.
 
 ## 📊 Fail2ban Dashboard
 
@@ -86,7 +86,7 @@ Nginx routes connections by SNI. Xray handles REALITY and direct TCP + TLS. For 
 
 ## 🖥️ System requirements
 
-- **Debian 12/13** or **Ubuntu 22.04/24.04/26.04** with systemd. See the [acceptance matrix](SERVER_TEST.md) for tested scenarios.
+- **Debian 12/13** or **Ubuntu 22.04/24.04/26.04** with systemd. See the [acceptance matrix](docs/SERVER_TEST.md) for tested scenarios.
 - A dedicated VPS, root, an interactive terminal, and working IPv4 SSH. Installation disables host IPv6 and resets UFW rules.
 - Two domains with A records pointing to the VPS. HTTP-01 requires inbound TCP 80 for certificate issuance and renewal, even when the port is normally closed.
 
@@ -98,9 +98,9 @@ For development testing, use the [script on main](https://raw.githubusercontent.
 
 ## 📚 Documentation
 
-- [Operations and troubleshooting](docs/OPERATIONS.md) · [Audit and Dashboard security diagram](AUDIT.md#путь-запроса-в-fail2ban-dashboard)
-- [Server acceptance](SERVER_TEST.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/sheijuro/xpro-deploy/releases)
-- [Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md) · [Gallery checklist](docs/screenshots/README.md)
+- [Operations and troubleshooting](docs/OPERATIONS.md) · [Audit and Dashboard security diagram](docs/AUDIT.md#путь-запроса-в-fail2ban-dashboard)
+- [Server acceptance](docs/SERVER_TEST.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/sheijuro/xpro-deploy/releases)
+- [Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md)
 
 ## ❤️ Credits
 

@@ -2426,7 +2426,7 @@ action_geoip() {
                 if geoip_enable; then apply_nginx && save_state && logger -t xpro_security -- admin_mode=geo; fi ;;
             2)  admin_mode standard ;;
             6)  admin_mode whitelist ;;
-            7)  say "SSH: используйте /run/xpro-nginx/ssh/admin.sock (см. SERVER_TEST.md)" "SSH target: /run/xpro-nginx/ssh/admin.sock (see SERVER_TEST.md)"
+            7)  say "SSH: используйте /run/xpro-nginx/ssh/admin.sock (см. docs/SERVER_TEST.md)" "SSH target: /run/xpro-nginx/ssh/admin.sock (see docs/SERVER_TEST.md)"
                 admin_mode local ;;
             3)  askl ip "IP или подсеть" "IP or subnet"
                 [[ -n "$ip" ]] && whitelist_add "$ip" ;;
