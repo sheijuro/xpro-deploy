@@ -8,7 +8,7 @@
 #       └─ всё остальное ──> 127.0.0.1:7443 (nginx https, основной домен):
 #             /<секрет>/         → панель 3x-ui          (127.0.0.1)
 #             /<секрет>/         → подписка / JSON        (127.0.0.1)
-#             /<секрет>/         → дашборд Fail2ban       (127.0.0.1:63034)
+#             /<секрет>/         → дашборд Fail2ban       (Unix socket)
 #             /<путь inbound'а>  → gRPC/XHTTP inbounds    (127.0.0.1, TLS снимает nginx)
 #             /                  → сайт-заглушка
 #   Reality target (свой же сайт) ─> 127.0.0.1:9443 (nginx https без proxy_protocol)
@@ -34,7 +34,7 @@ export LC_ALL=C.UTF-8
 set -uo pipefail
 
 # ─── Константы ───────────────────────────────────────────────────────────────
-XPRO_VERSION="1.6.0"     # номер версии: показывается в шапке меню, совпадает с тегом релиза на GitHub
+XPRO_VERSION="1.7.0"     # номер версии: показывается в шапке меню, совпадает с тегом релиза на GitHub
 XUIDB="/etc/x-ui/x-ui.db"
 XUI_DIR="/usr/local/x-ui"
 STATE_DIR="/etc/xpro"
@@ -51,6 +51,7 @@ PORT80_MODE="open"
 
 # Шифрованный DNS для самой системы (DNS over TLS через systemd-resolved)
 DOT_CONF="/etc/systemd/resolved.conf.d/xpro-dot.conf"
+LLMNR_CONF="/etc/systemd/resolved.conf.d/99-xpro-llmnr.conf"
 PUBLISH_PANEL=y          # панель всегда публикуется через nginx по секретному пути
 FINGERPRINT="firefox"    # uTLS-отпечаток во всех Reality-настройках
 
@@ -74,6 +75,10 @@ WHITELIST_FILE="${STATE_DIR}/whitelist.txt"
 # Значения по умолчанию; реальные приходят из state.env
 F2B_PATH=""              # секретный путь дашборда (пусто = дашборд не установлен)
 GEOIP_ENABLED="n"
+ADMIN_MODE=standard
+DASH_SOCKET=/run/xpro-nginx/gateway/http.sock
+NGINX_RUNTIME_UNIT=/etc/systemd/system/nginx.service.d/60-xpro-runtime.conf
+release_stage=""
 
 # Сайты-заглушки встроены в скрипт (см. site_template): из интернета ничего не скачивается
 SITE_COUNT=25
@@ -113,7 +118,7 @@ die()     { printf '%s\n' "${ESC}[1;31m[$(L "ОШИБКА" "ERROR")]${ESC}[0m $(
 
 load_lang() {
     [[ -f "$LANG_FILE" ]] || return 1
-    XLANG=$(tr -dc 'a-z' < "$LANG_FILE")
+    XLANG=$(LC_ALL=C tr -dc '[:lower:]' < "$LANG_FILE")
     [[ "$XLANG" == en ]] || XLANG="ru"
 }
 
@@ -199,7 +204,7 @@ gen_random_string() { head -c 4096 /dev/urandom | tr -dc 'a-zA-Z0-9' | head -c "
 gen_group_id()      { head -c 4096 /dev/urandom | tr -dc 'a-z0-9'    | head -c 16; }
 
 # ─── Состояние установки (домены, пути, порты) ───────────────────────────────
-STATE_VARS=(MAIN_DOMAIN REALITY_DOMAIN PANEL_PORT PANEL_PATH SUB_PORT SUB_PATH JSON_PATH PROJECT_NAME F2B_PATH GEOIP_ENABLED PORT80_MODE)
+STATE_VARS=(MAIN_DOMAIN REALITY_DOMAIN PANEL_PORT PANEL_PATH SUB_PORT SUB_PATH JSON_PATH PROJECT_NAME F2B_PATH GEOIP_ENABLED PORT80_MODE ADMIN_MODE)
 
 save_state() (
     local v tmp
@@ -213,8 +218,15 @@ save_state() (
 
 load_state() {
     [[ -f "$STATE_FILE" ]] || return 1
+    ADMIN_MODE=standard
+    # state.env is a root-owned, dynamically located file containing printf %q assignments.
+    local owner_mode
+    owner_mode=$(stat -c '%u:%a' -- "$STATE_FILE") || return 1
+    [[ ! -L "$STATE_FILE" && "$owner_mode" =~ ^0:[0-7][0145][0145]$ ]] || return 1
     # shellcheck disable=SC1090
-    . "$STATE_FILE"
+    . "$STATE_FILE" || return 1
+    if [[ $GEOIP_ENABLED == y ]]; then ADMIN_MODE=geo; fi
+    case "$ADMIN_MODE:$GEOIP_ENABLED" in standard:n|geo:y|local:n|whitelist:n) ;; *) return 1;; esac
 }
 
 # Пункты меню 2 и 3 работают только с установкой, сделанной этим скриптом
@@ -440,7 +452,7 @@ flag_from_iso() {
     for i in 0 1; do
         n=$(printf '%d' "'${code:i:1}")
         b=$(printf '%02X' $(( n - 65 + 0xA6 )))
-        out+=$(printf "\\xF0\\x9F\\x87\\x$b")
+        out+=$(printf '%b' "\\xF0\\x9F\\x87\\x$b")
     done
     printf '%s' "$out"
 }
@@ -598,7 +610,11 @@ build_settings() {
 }
 
 find_xray() {
-    XRAY_BIN=$(ls "$XUI_DIR"/bin/xray-linux-* 2>/dev/null | head -1)
+    local candidate
+    XRAY_BIN=""
+    for candidate in "$XUI_DIR"/bin/xray-linux-*; do
+        if [[ -f "$candidate" && -x "$candidate" ]]; then XRAY_BIN="$candidate"; break; fi
+    done
     [[ -x "$XRAY_BIN" ]] || die "Не найден бинарник xray в $XUI_DIR/bin" "xray binary not found in $XUI_DIR/bin"
 }
 
@@ -655,7 +671,7 @@ build_stream() {
         + (if   $net == "tcp"  then {tcpSettings:{acceptProxyProtocol:$pp, header:{type:"none"}}}
            elif $net == "ws"   then {wsSettings:{acceptProxyProtocol:false, path:("/"+$path), host:$host, headers:{}}}
            elif $net == "grpc" then {grpcSettings:{serviceName:$path, authority:(if $sec=="reality" then "" else $host end), multiMode:false}}
-           else {xhttpSettings:{path:("/"+$path), host:(if $sec=="reality" then "" else $host end), mode:"auto"}} end)
+           elif $net == "xhttp" then {xhttpSettings:{path:("/"+$path), host:(if $sec=="reality" then "" else $host end), mode:"auto"}} else error("Unsupported network") end)
         + (if $pp and $net != "tcp" then {sockopt:{acceptProxyProtocol:true}} else {} end)')
     jq -e . <<<"$STREAM_JSON" >/dev/null || die "Сформирован некорректный JSON stream_settings" "Generated stream_settings JSON is invalid"
 }
@@ -1158,7 +1174,7 @@ h2_location() {           # PATH PORT
         grpc_pass grpc://127.0.0.1:$2;
         grpc_set_header Host            \$host;
         grpc_set_header X-Real-IP       \$remote_addr;
-        grpc_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        grpc_set_header X-Forwarded-For \$remote_addr;
         grpc_socket_keepalive on;
         grpc_read_timeout     1h;
         grpc_send_timeout     1h;
@@ -1179,7 +1195,7 @@ ws_location() {           # PATH PORT
         proxy_set_header Connection      "upgrade";
         proxy_set_header Host            \$host;
         proxy_set_header X-Real-IP       \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For \$remote_addr;
         proxy_read_timeout 1h;
         proxy_send_timeout 1h;
         proxy_buffering    off;
@@ -1193,6 +1209,10 @@ write_vhost() {
     dir=$(site_dir "$1") || return 1
     if [[ $4 == public ]]; then
         listeners="listen 127.0.0.1:${WWW_PORT} ssl${H2_LISTEN} proxy_protocol$2;"
+        if [[ "$1" == "$MAIN_DOMAIN" && "$ADMIN_MODE" == local ]]; then
+            listeners+="
+    listen unix:/run/xpro-nginx/ssh/admin.sock ssl${H2_LISTEN};"
+        fi
     else
         [[ -z $3 ]] || return 1
         listeners="listen 127.0.0.1:${TARGET_PORT} ssl${H2_LISTEN}$2;
@@ -1224,6 +1244,116 @@ $3
 }
 EOF
 }
+
+# Nginx owns both listeners. The dashboard API has a separate RuntimeDirectory.
+nginx_runtime_unit() {
+    cat <<'UNIT'
+[Service]
+RuntimeDirectory=xpro-nginx
+RuntimeDirectoryMode=0755
+# Prepare socket directories before the Debian/Ubuntu package preflight.
+ExecStartPre=
+ExecStartPre=/usr/bin/install -d -m 0750 -o root -g www-data /run/xpro-nginx/gateway
+ExecStartPre=/usr/bin/install -d -m 0700 -o root -g root /run/xpro-nginx/ssh
+ExecStartPre=/usr/sbin/nginx -t -q -g 'daemon on; master_process on;'
+UNIT
+}
+
+nginx_runtime() (
+    local dir="${NGINX_RUNTIME_UNIT%/*}" temp path
+    for path in /run/xpro-nginx /run/xpro-nginx/gateway /run/xpro-nginx/ssh "$dir" "$NGINX_RUNTIME_UNIT"; do
+        [[ ! -L "$path" ]] || return 1
+    done
+    install -d -m 755 "$dir" || return 1
+    temp=$(mktemp "$dir/.xpro-runtime.XXXXXXXX") || return 1
+    trap 'rm -f -- "$temp"' EXIT
+    nginx_runtime_unit > "$temp" || return 1
+    if ! cmp -s -- "$temp" "$NGINX_RUNTIME_UNIT"; then
+        chmod 644 "$temp" && mv -fT -- "$temp" "$NGINX_RUNTIME_UNIT" || return 1
+        systemctl daemon-reload || return 1
+    fi
+    # nginx -t and reload also need the directories before the first managed start.
+    install -d -m 0755 -o root -g root /run/xpro-nginx &&
+        install -d -m 0750 -o root -g www-data /run/xpro-nginx/gateway &&
+        install -d -m 0700 -o root -g root /run/xpro-nginx/ssh
+)
+
+nginx_socket_migrate() (
+    local site=/etc/nginx/sites-available/xpro.conf snapshot path active=n
+    local web=n ssh=n attempt
+    local old_web=/var/lib/xpro-gateway/http.sock old_ssh=/var/lib/xpro-ssh/admin.sock
+    if grep -Fq "listen unix:$old_web;" "$DASH_NGINX_CONF" 2>/dev/null; then
+        grep -Fq "proxy_pass http://unix:$old_web:/;" "$site" || return 1
+        web=y
+    elif grep -Fq "proxy_pass http://unix:$old_web:/;" "$site" 2>/dev/null; then
+        return 1
+    fi
+    if grep -Fq "listen unix:$old_ssh " "$site" 2>/dev/null; then ssh=y; fi
+    [[ $web == y || $ssh == y ]] || return 0
+    # Inspect old listeners for recovery context. The migration never unlinks these paths.
+    local listeners
+    if listeners=$(ss -Hxl); then
+        if awk -v web="$old_web" -v ssh="$old_ssh" '
+            { for (i=1; i<=NF; i++) if ($i==web || $i==ssh) found=1 }
+            END { exit !found }
+        ' <<<"$listeners"; then
+            msg_inf "На старом пути есть активный Unix-слушатель. Его файл xpro не удалит." \
+                    "An active Unix listener uses a legacy path. xpro will leave its file alone."
+        fi
+    fi
+    local files=("$site" "$NGINX_RUNTIME_UNIT")
+    if [[ $web == y ]]; then files+=("$DASH_NGINX_CONF"); fi
+    snapshot=$(mktemp -d /root/.xpro-nginx-sockets.XXXXXXXX) || return 1
+    trap 'rm -rf -- "$snapshot"' EXIT
+    for path in "${files[@]}"; do
+        [[ ! -L "$path" ]] || return 1
+        if [[ -e $path ]]; then
+            [[ -f $path ]] && cp -a --parents -- "$path" "$snapshot" || return 1
+        fi
+    done
+    systemctl is-active --quiet nginx && active=y
+    # Invoked by the EXIT trap after the generated files have been snapshotted.
+    # shellcheck disable=SC2329
+    restore() {
+        local file failed=n
+        if [[ $active == n ]]; then systemctl stop nginx || failed=y; fi
+        for file in "${files[@]}"; do
+            if [[ -f "$snapshot$file" ]]; then
+                cp -p -- "$snapshot$file" "$file" || failed=y
+            else
+                rm -f -- "$file" || failed=y
+            fi
+        done
+        systemctl daemon-reload || failed=y
+        if [[ $active == y ]]; then nginx -t && systemctl reload-or-restart nginx || failed=y; fi
+        [[ $failed == n ]]
+    }
+    trap 'rc=$?; if (( rc == 0 )) || restore; then rm -rf -- "$snapshot"; else msg_wrn "Откат не завершён: $snapshot" "Rollback incomplete: $snapshot"; fi; exit "$rc"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+
+    nginx_runtime || return 1
+    if [[ $web == y ]]; then
+        sed -i "s|listen unix:$old_web;|listen unix:$DASH_SOCKET;|" "$DASH_NGINX_CONF" &&
+            sed -i "s|proxy_pass http://unix:$old_web:/;|proxy_pass http://unix:$DASH_SOCKET:/;|" "$site" || return 1
+    fi
+    if [[ $ssh == y ]]; then
+        sed -i "s|listen unix:$old_ssh |listen unix:/run/xpro-nginx/ssh/admin.sock |" "$site" || return 1
+    fi
+    nginx -t || return 1
+    if [[ $active == y ]]; then systemctl reload nginx || return 1
+    else systemctl start nginx || return 1; fi
+    for attempt in {1..20}; do
+        if systemctl is-active --quiet nginx && ss -Hltnp "sport = :443" | grep -q '"nginx"' &&
+           { [[ $web == n ]] || [[ $(http_code http://localhost/ --unix-socket "$DASH_SOCKET") == 200 ]]; } &&
+           { [[ $ssh == n ]] || [[ -S /run/xpro-nginx/ssh/admin.sock ]]; }; then
+            msg_ok "Unix-сокеты Nginx перенесены в /run." "Nginx Unix sockets migrated to /run."
+            return 0
+        fi
+        sleep 0.25
+    done
+    return 1
+)
 
 # Применение конфигурации с возвратом прежнего дерева при ошибке.
 apply_nginx() {
@@ -1260,16 +1390,11 @@ nginx_transaction() {
 }
 
 render_nginx() {
+    nginx_runtime || return 1
     msg_inf "Сборка конфигурации Nginx..." "Building Nginx configuration..."
     # Каждый раз проверяем основу (nginx.conf, модуль stream, хеши): это быстро и чинит
     # серверы, где nginx.conf успели заменить или он был нестандартным с самого начала
     setup_nginx_base || return 1
-
-    # Подключения WebSocket, созданные прежними версиями скрипта, предлагали клиенту h2 —
-    # с ним WebSocket через nginx не работает. Исправляем их адрес в подписке на HTTP/1.1.
-    sqlite3 "$XUIDB" "UPDATE hosts SET alpn='[\"http/1.1\"]'
-        WHERE inbound_id IN (SELECT id FROM inbounds WHERE json_extract(stream_settings,'\$.network')='ws')
-          AND security='tls' AND alpn<>'[\"http/1.1\"]';" 2>/dev/null || true
 
     # nginx >= 1.25.1: "http2 on;", старше (Debian 12) — "listen ... http2"
     local ngx_ver
@@ -1364,10 +1489,35 @@ EOF
         geo_guard='if ($xpro_admin_allowed = 0) { return 444; }   # GeoIP: только разрешённая страна и whitelist'
     fi
 
+    case "$ADMIN_MODE" in
+        geo) [[ $GEOIP_ENABLED == y ]] || return 1 ;;
+        whitelist)
+            local trusted ip
+            trusted=$(whitelist_list) && [[ -n "$trusted" ]] || return 1
+            {
+                echo 'geo $xpro_explicit {'
+                echo '    default 0;'
+                while read -r ip; do printf '    %s 1;\n' "$ip"; done <<<"$trusted"
+                echo '}'
+            } >> "$NGX_CONF" || return 1
+            geo_guard='if ($xpro_explicit = 0) { return 444; }' ;;
+        local)
+            geo_guard='if ($remote_addr != "unix:") { return 444; }' ;;
+        standard) [[ $GEOIP_ENABLED == n ]] || return 1 ;;
+        *) return 1 ;;
+    esac
+    geo_guard="if (\$host != $MAIN_DOMAIN) { return 444; }
+        if (\$ssl_server_name != $MAIN_DOMAIN) { return 444; }
+        $geo_guard"
     local main_locations=""
     if [[ $PUBLISH_PANEL == y ]]; then
         main_locations+="
     # Панель 3x-ui (reverse proxy)
+    location = /${PANEL_PATH} {
+        access_log off;
+        ${geo_guard}
+        return 301 /${PANEL_PATH}/;
+    }
     location /${PANEL_PATH}/ {
         access_log off;
         ${geo_guard}
@@ -1376,7 +1526,7 @@ EOF
         proxy_set_header Connection \"upgrade\";
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For \$remote_addr;
         proxy_set_header X-Forwarded-Proto https;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
@@ -1392,13 +1542,13 @@ EOF
         access_log off;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For \$remote_addr;
         proxy_set_header X-Forwarded-Proto https;
         proxy_pass http://127.0.0.1:${SUB_PORT};
     }
 "
     done
-    # Дашборд Fail2ban: секретный путь → внутренний сервер на 127.0.0.1.
+    # Дашборд Fail2ban: секретный путь → внутренний Unix-сокет.
     # Слэш в конце proxy_pass срезает префикс пути, сайт дашборда живёт в корне внутреннего сервера.
     if [[ -n "$F2B_PATH" && -f "$DASH_NGINX_CONF" ]]; then
         main_locations+="
@@ -1411,11 +1561,11 @@ EOF
     location /${F2B_PATH}/ {
         ${geo_guard}
         access_log off;
-        proxy_pass http://127.0.0.1:${DASH_PORT}/;
+        proxy_pass http://unix:${DASH_SOCKET}:/;
         proxy_http_version 1.1;
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For \$remote_addr;
         proxy_set_header X-Forwarded-Proto https;
     }
 "
@@ -1445,13 +1595,14 @@ EOF
 
     # «Перезапущен» ещё не значит «работает как надо»: проверяем, что наши файлы загружены
     # и nginx действительно слушает нужные порты. Иначе сразу говорим, что именно не так.
+    systemctl is-active --quiet nginx || return 1
     local dump p miss=""
     dump=$(nginx -T 2>/dev/null)
     grep -q '^# configuration file /etc/nginx/sites-enabled/xpro.conf:' <<<"$dump" \
         || miss+="$(L "конфиг сайтов не загружен" "the site config is not loaded"); "
     sleep 1
     for p in 443 "$WWW_PORT" "$TARGET_PORT" "$FB_H1_PORT" "$FB_H2_PORT"; do port_is_listening "$p" || miss+=" $p"; done
-    if [[ -n "$F2B_PATH" && -f "$DASH_NGINX_CONF" ]]; then port_is_listening "$DASH_PORT" || miss+="$(L "порт дашборда" "dashboard port") ${DASH_PORT}; "; fi
+    if [[ -n "$F2B_PATH" && -f "$DASH_NGINX_CONF" && ! -S "$DASH_SOCKET" ]]; then miss+=" dashboard socket"; fi
     if [[ -n "$miss" ]]; then
         msg_wrn "Nginx запущен, но не всё заработало: ${miss}" "Nginx is running, but not everything works: ${miss}"
         say "  Что nginx сейчас слушает:" "  What nginx is listening on now:"
@@ -2031,6 +2182,7 @@ change_whitelist() (
     if [[ -f "$jail" ]]; then cp -p "$jail" "$work/jail" || return 1; fi
     install -m 600 "$work/new" "$work/publish" && mv -fT "$work/publish" "$WHITELIST_FILE" || return 1
     if sync_ignoreip "$jail" "$work/old" && geoip_reload; then
+        logger -t xpro_security -- "whitelist=$op" || :
         msg_ok "Whitelist обновлён." "Whitelist updated."; return 0
     fi
     mv -fT "$work/old" "$WHITELIST_FILE" || return 1
@@ -2083,7 +2235,7 @@ geoip_download_db() (
     tmp=$(mktemp -d "$dir/.mmdb.XXXXXXXX") || return 1
     trap 'rm -rf -- "$tmp"' EXIT
     for ym in "$(date +%Y-%m)" "$(date -d "$(date +%Y-%m-15) -1 month" +%Y-%m)"; do
-        wget -q -T 60 -O "$tmp/db.gz" "https://download.db-ip.com/free/dbip-country-lite-${ym}.mmdb.gz" &&
+        wget --https-only -q -T 60 -O "$tmp/db.gz" "https://download.db-ip.com/free/dbip-country-lite-${ym}.mmdb.gz" &&
             gzip -dc "$tmp/db.gz" > "$tmp/db" || continue
         /usr/bin/python3 - "$tmp/db" <<'PY' || continue
 import ipaddress, sys
@@ -2180,20 +2332,42 @@ geoip_enable() {
         "$GEOIP_UPDATER" > "$GEOIP_CRON"
     chmod 644 "$GEOIP_CRON"
 
-    GEOIP_ENABLED="y"
+    GEOIP_ENABLED="y"; ADMIN_MODE=geo
     msg_ok "GeoIP готов: панель и дашборд доступны только из ${GEOIP_ALLOW_COUNTRY} и с адресов whitelist." "GeoIP is ready: the panel and dashboard are reachable only from ${GEOIP_ALLOW_COUNTRY} and whitelisted addresses."
 }
 
-geoip_disable() {
-    GEOIP_ENABLED="n"
-    apply_nginx                       # убирает проверку из location панели и дашборда
-    rm -f "$GEOIP_CONF" "$GEOIP_UPDATER" "$GEOIP_CRON"
-    nginx -t && systemctl reload nginx && save_state || return 1
-    msg_ok "GeoIP-защита отключена. Whitelist сохранён." "GeoIP protection disabled. The whitelist is kept."
+admin_mode_name() {
+    case "$ADMIN_MODE" in
+        standard) L "Стандартный" "Standard" ;;
+        geo) L "GeoIP и белый список" "GeoIP + whitelist" ;;
+        whitelist) L "Только белый список" "Whitelist only" ;;
+        local) L "Только локальный доступ через SSH" "Local only via SSH" ;;
+    esac
+}
+
+admin_mode() {
+    local previous="$ADMIN_MODE" was="$GEOIP_ENABLED" trusted
+    case "$1" in
+        standard|local) ;;
+        whitelist)
+            trusted=$(whitelist_list) && [[ -n "$trusted" ]] ||
+                { msg_wrn "Сначала добавьте IP." "Add a trusted IP first."; return 1; } ;;
+        *) return 1 ;;
+    esac
+    ADMIN_MODE="$1"; GEOIP_ENABLED=n
+    if nginx_transaction && save_state; then
+        logger -t xpro_security -- "admin_mode=$ADMIN_MODE" || :
+        msg_ok "Режим: $(admin_mode_name)" "Mode: $(admin_mode_name)"
+        return 0
+    fi
+    ADMIN_MODE="$previous"; GEOIP_ENABLED="$was"
+    nginx_transaction || return 1
+    return 1
 }
 
 # Применить изменения whitelist к работающему nginx
 geoip_reload() {
+    if [[ $ADMIN_MODE == whitelist ]]; then nginx_transaction; return; fi
     [[ $GEOIP_ENABLED == y ]] || return 0
     local old
     old=$(mktemp) || return 1
@@ -2208,6 +2382,7 @@ geoip_reload() {
 }
 
 geoip_status() {
+    echo "  $(L "Доступ администратора" "Admin access"): $(admin_mode_name)"
     if [[ $GEOIP_ENABLED == y ]]; then
         say "  GeoIP-защита: ${ESC}[1;32mвключена${ESC}[0m (разрешена страна ${GEOIP_ALLOW_COUNTRY} + whitelist)" "  GeoIP protection: ${ESC}[1;32menabled${ESC}[0m (allowed country ${GEOIP_ALLOW_COUNTRY} + whitelist)"
         [[ -f "$GEOIP_DB" ]] && say "  База: ${GEOIP_DB} от $(date -r "$GEOIP_DB" '+%d.%m.%Y')" \
@@ -2215,8 +2390,7 @@ geoip_status() {
     else
         say "  GeoIP-защита: ${ESC}[1;33mвыключена${ESC}[0m" "  GeoIP protection: ${ESC}[1;33mdisabled${ESC}[0m"
     fi
-    say "  Всегда разрешены: 127.0.0.1 и адреса сервера ($(server_ips | paste -sd' '))" "  Always allowed: 127.0.0.1 and the server addresses ($(server_ips | paste -sd' '))"
-    echo "  Whitelist:"
+    say "  Белый список:" "  Whitelist:"
     local list
     list=$(whitelist_list)
     if [[ -n "$list" ]]; then sed 's/^/    /' <<<"$list"; else say "    (пусто)" "    (empty)"; fi
@@ -2232,13 +2406,15 @@ action_geoip() {
         geoip_status
         echo
         say "  [1] Включить GeoIP-защиту" "  [1] Enable GeoIP protection"
-        say "  [2] Отключить GeoIP-защиту" "  [2] Disable GeoIP protection"
+        say "  [2] Стандартный — без фильтра по IP" "  [2] Standard — no IP filter"
+        say "  [6] Только белый список" "  [6] Whitelist only"
+        say "  [7] Только локальный доступ через SSH" "  [7] Local only via SSH"
         say "  [3] Добавить IP в whitelist" "  [3] Add an IP to the whitelist"
         say "  [4] Удалить IP из whitelist" "  [4] Remove an IP from the whitelist"
         say "  [5] Обновить базу GeoIP" "  [5] Update the GeoIP database"
         say "  [0] Назад" "  [0] Back"
         read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || input_closed
-        if [[ $INSTALLED == n && "$c" =~ ^[125]$ ]]; then
+        if [[ $INSTALLED == n && "$c" =~ ^[12567]$ ]]; then
             msg_wrn "GeoIP защищает панель и дашборд — сначала установите 3x-ui (пункт [1] главного меню)." "GeoIP protects the panel and dashboard — install 3x-ui first (item [1] of the main menu)."
             msg_inf "Whitelist можно заполнить уже сейчас (пункты [3] и [4]): он применится при включении." "The whitelist can be filled right now (items [3] and [4]): it is applied when GeoIP is enabled."
             continue
@@ -2247,8 +2423,11 @@ action_geoip() {
             1)  msg_wrn "Если вы сами не в ${GEOIP_ALLOW_COUNTRY} и вашего IP нет в whitelist — панель перестанет открываться." "If you are not in ${GEOIP_ALLOW_COUNTRY} yourself and your IP is not whitelisted, the panel will stop opening."
                 msg_wrn "Вернуть доступ можно будет по SSH: это меню, пункт [2]." "Access can be restored over SSH: this menu, item [2]."
                 whitelist_ask
-                if geoip_enable; then apply_nginx && save_state; fi ;;
-            2)  geoip_disable ;;
+                if geoip_enable; then apply_nginx && save_state && logger -t xpro_security -- admin_mode=geo; fi ;;
+            2)  admin_mode standard ;;
+            6)  admin_mode whitelist ;;
+            7)  say "SSH: используйте /run/xpro-nginx/ssh/admin.sock (см. SERVER_TEST.md)" "SSH target: /run/xpro-nginx/ssh/admin.sock (see SERVER_TEST.md)"
+                admin_mode local ;;
             3)  askl ip "IP или подсеть" "IP or subnet"
                 [[ -n "$ip" ]] && whitelist_add "$ip" ;;
             4)  askl ip "IP или подсеть для удаления" "IP or subnet to remove"
@@ -2418,9 +2597,9 @@ EOF
 }
 
 ###############################################################################
-# ДАШБОРД FAIL2BAN (127.0.0.1:63034, наружу — https://домен/секретный-путь/)
+# ДАШБОРД FAIL2BAN (Unix socket, наружу — https://домен/секретный-путь/)
 ###############################################################################
-DASH_USER=""; DASH_PASS=""; DASH_PASS_GENERATED="n"
+DASH_USER=""; DASH_PASS=""
 
 dash_ask_credentials() {
     while true; do
@@ -2428,13 +2607,13 @@ dash_ask_credentials() {
         [[ "$DASH_USER" =~ ^[A-Za-z0-9._-]{1,32}$ ]] && break
         msg_wrn "Допустимы латинские буквы, цифры и символы . _ - (до 32 символов)." "Latin letters, digits and . _ - are allowed (up to 32 characters)."
     done
-    DASH_PASS_GENERATED="n"
     local again
     while true; do
         read -rsp "$(L "Пароль дашборда (не короче 10 символов, Enter = сгенерировать): " "Dashboard password (at least 10 characters, Enter = generate): ")" DASH_PASS || input_closed; echo
         if [[ -z "$DASH_PASS" ]]; then
-            DASH_PASS=$(gen_random_string 20); DASH_PASS_GENERATED="y"; break
+            DASH_PASS=$(gen_random_string 20); break
         fi
+        if (( $(LC_ALL=C printf %s "$DASH_PASS" | wc -c) > 72 )); then msg_wrn "Максимум 72 байта для bcrypt." "bcrypt accepts at most 72 bytes."; continue; fi
         if (( ${#DASH_PASS} < 10 )); then msg_wrn "Пароль слишком короткий." "The password is too short."; continue; fi
         read -rsp "$(L "Повторите пароль: " "Repeat the password: ")" again || input_closed; echo
         [[ "$DASH_PASS" == "$again" ]] && break
@@ -2442,14 +2621,16 @@ dash_ask_credentials() {
     done
 }
 
-# dash_write_htpasswd [-B|-m] — пароль идёт через stdin и не виден в списке процессов
-dash_write_htpasswd() {
-    printf '%s' "$DASH_PASS" | htpasswd -i "${1:--B}" -c "$DASH_HTPASSWD" "$DASH_USER" >/dev/null 2>&1 || return 1
-    chown root:www-data "$DASH_HTPASSWD"
-    chmod 640 "$DASH_HTPASSWD"
-}
+# Atomic replacement also invalidates sessions tied to the previous inode.
+dash_write_htpasswd() (
+    umask 077
+    local tmp
+    tmp=$(mktemp "$DASH_HTPASSWD.XXXXXX") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    printf '%s\n' "$DASH_PASS" | htpasswd -i -B -C 10 -c "$tmp" "$DASH_USER" >/dev/null 2>&1 &&
+        chown root:www-data "$tmp" && chmod 640 "$tmp" && mv -f -- "$tmp" "$DASH_HTPASSWD"
+)
 
-# Файлы дашборда: пароли, сайт, внутренний сервер nginx, генератор данных, cron.
 # Location на основном домене добавляет apply_nginx (по F2B_PATH).
 dash_install() {
     msg_inf "Установка дашборда Fail2ban..." "Installing the Fail2ban dashboard..."
@@ -2459,13 +2640,99 @@ dash_install() {
     fi
     systemctl enable --now cron >/dev/null 2>&1
 
-    dash_write_htpasswd -B || { msg_wrn "htpasswd не смог создать файл паролей." "htpasswd could not create the password file."; return 1; }
-
-    dash_upgrade || return 1
+    dash_upgrade install || return 1
     [[ "$F2B_PATH" =~ ^[A-Za-z0-9]{8,}$ ]] || F2B_PATH=$(gen_random_string 12)
 }
 
+dash_scrub_summary() {
+    [[ -f "$SUMMARY_FILE" && ! -L "$SUMMARY_FILE" ]] || return 0
+    python3 - "$SUMMARY_FILE" <<'SCRUB'
+from pathlib import Path
+import os, re, sys, tempfile
+file = Path(sys.argv[1])
+lines = file.read_bytes().decode('utf-8', 'surrogateescape').splitlines(True)
+for i in range(3, len(lines)):
+    if (re.match(r'^(?:├─ Дашборд Fail2ban|├─ Fail2ban dashboard|Дашборд Fail2ban — обновлено |Fail2ban dashboard — updated )',lines[i-3])
+        and re.match(r'^[│ ]+\s*(Ссылка|Link):\s+https://',lines[i-2])
+        and re.match(r'^[│ ]+\s*(Логин|Login):',lines[i-1])
+        and re.match(r'^[│ ]+\s*(Пароль|Password):',lines[i])):
+        lines[i] = ''
+data = ''.join(lines).encode('utf-8','surrogateescape')
+if data != file.read_bytes():
+    with tempfile.NamedTemporaryFile(dir=file.parent, delete=False) as out:
+        out.write(data)
+    os.replace(out.name,file)
+SCRUB
+}
+
+dash_restore() {
+    local path failed=n
+    systemctl stop xpro-dashboard.service 2>/dev/null || :
+    if [[ "$enabled" != y ]]; then systemctl disable xpro-dashboard.service 2>/dev/null || :; fi
+    for path in "${files[@]}"; do
+        if [[ -f "$snapshot$path" ]]; then
+            cp -p -- "$snapshot$path" "$path" || failed=y
+        elif [[ -f "$path" ]]; then
+            rm -f -- "$path" || failed=y
+        fi
+    done
+    systemctl daemon-reload || failed=y
+    if [[ "$enabled" == y ]]; then systemctl enable xpro-dashboard.service || failed=y; fi
+    if [[ "$running" == y ]]; then systemctl restart xpro-dashboard.service || failed=y; fi
+    if systemctl is-active --quiet nginx; then nginx -t && systemctl reload nginx || failed=y; fi
+    [[ "$failed" == n ]]
+}
+
 dash_upgrade() (
+    local snapshot path running=n enabled=n site=/etc/nginx/sites-available/xpro.conf
+    local files=("$DASH_HTPASSWD" "$DASH_NGINX_CONF" "$site" "$DASH_GEN" "$DASH_CRON"
+        "$DASH_ROOT/index.html" "$DASH_ROOT/api/data.html" "$DASH_ROOT/assets/"{style.css,app.js,echarts-5.6.0.min.js}
+        /usr/local/lib/xpro-dashboard/{api.py,key.env,revision} /etc/systemd/system/xpro-dashboard.service)
+    snapshot=$(mktemp -d /root/.xpro-dashboard.XXXXXXXX) || return 1
+    trap 'rm -rf -- "$snapshot"' EXIT
+    for path in "${files[@]}"; do
+        [[ ! -L "$path" ]] || return 1
+        if [[ -e "$path" ]]; then
+            [[ -f "$path" ]] && cp -a --parents -- "$path" "$snapshot" || return 1
+        fi
+    done
+    systemctl is-active --quiet xpro-dashboard && running=y
+    systemctl is-enabled --quiet xpro-dashboard && enabled=y
+    trap 'rc=$?; if (( rc == 0 )) || dash_restore; then rm -rf -- "$snapshot"; else echo "Recovery required: $snapshot" >&2; fi; exit "$rc"' EXIT
+    trap 'exit 130' INT TERM HUP
+    if [[ ${1:-} == install ]]; then dash_write_htpasswd || return 1; fi
+    dash_publish "$site" || return 1
+    if systemctl is-active --quiet nginx; then
+        local ok=n
+        for _ in {1..20}; do
+            if [[ $(http_code http://localhost/ --unix-socket "$DASH_SOCKET") == 200 &&
+                  $(http_code http://localhost/api/summary --unix-socket "$DASH_SOCKET") == 403 ]]; then ok=y; break; fi
+            sleep 0.25
+        done
+        [[ $ok == y ]] || return 1
+        if [[ ${1:-} == install ]]; then dash_selftest || return 1; fi
+    fi
+    dash_scrub_summary || return 1
+    logger -t xpro_security -- dashboard_upgrade || :
+    return 0
+)
+
+dash_password_change() (
+    local old
+    old=$(mktemp /etc/nginx/.xpro-password.XXXXXXXX) || return 1
+    trap 'rm -f -- "$old"' EXIT
+    cp -p "$DASH_HTPASSWD" "$old" || return 1
+    dash_write_htpasswd || return 1
+    if ! dash_selftest || ! systemctl restart xpro-dashboard.service; then
+        mv -fT "$old" "$DASH_HTPASSWD" || return 1
+        systemctl restart xpro-dashboard.service || return 1
+        return 1
+    fi
+    logger -t xpro_security -- password_changed || :
+)
+
+dash_publish() (
+    local site="$1"
     local digest=bf4a223524e40b77c304bec67e1222cf551f14880cf42c69dc046558e11c07b1
     local asset="$DASH_ROOT/assets/echarts-5.6.0.min.js" tmp key
     mkdir -p "$DASH_ROOT/assets" || return 1
@@ -2482,7 +2749,7 @@ dash_upgrade() (
     [[ "$key" =~ ^[a-f0-9]{64}$ ]] || return 1
     local ready=n
     for _ in {1..20}; do
-        if [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 http://127.0.0.1:63035/api/summary)" == 403 ]] &&
+        if [[ "$(curl -q --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 1 --unix-socket /run/xpro-dashboard/api.sock http://localhost/api/summary)" == 403 ]] &&
            systemctl is-active --quiet xpro-dashboard; then ready=y; break; fi
         sleep 0.25
     done
@@ -2533,38 +2800,41 @@ NGINX_HTTP_HASH
             [[ "$rc" == 1 ]] || return 1
         fi
     done
-    # Внутренний сервер: только loopback, HTTP, без сертификатов
+    nginx_runtime || return 1
+    # Внутренний HTTP-сервер Nginx на Unix-сокете
     cat > "$tmp/nginx" <<EOF
 # Дашборд Fail2ban — создано xpro.sh.
-# Слушает ТОЛЬКО 127.0.0.1 по HTTP. Снаружи: https://<основной домен>/<секретный путь>/
+# HTTP только через Unix-сокет. Снаружи: https://<основной домен>/<секретный путь>/
 limit_req_zone \$binary_remote_addr zone=f2b_dash:1m rate=30r/m;
+limit_req_zone \$binary_remote_addr zone=xpro_login:1m rate=5r/m;
+limit_req_zone \$server_name zone=xpro_login_total:1m rate=30r/m;
 $dash_hash
+log_format xpro_login_event 'dashboard_login status=\$status';
 upstream xpro_dashboard_api {
-    server 127.0.0.1:63035;
-    keepalive 4;
-    keepalive_timeout 65s;
+    server unix:/run/xpro-dashboard/api.sock;
 }
 map \$uri \$xpro_dash_cache {
-    default "no-cache, must-revalidate";
+    default "no-store";
     ~*^/assets/echarts[.]5[.]6[.]0[.]min[.]js$ "public, max-age=31536000, immutable";
     ~^/api/ "no-store";
 }
 
 server {
-    listen 127.0.0.1:${DASH_PORT};
+    listen unix:${DASH_SOCKET};
     server_name _;
 
     # Реальный IP клиента передаёт основной nginx в заголовке X-Real-IP
-    set_real_ip_from 127.0.0.1;
+    set_real_ip_from unix:;
     real_ip_header   X-Real-IP;
     absolute_redirect off;
 
     root  ${DASH_ROOT};
     index index.html;
 
-    # Отдельные логи: не попадают в джейлы nginx-scanners / nginx-4xx-flood
-    access_log /var/log/nginx/f2b-dash.access.log;
-    error_log  /var/log/nginx/f2b-dash.error.log;
+    # Log only login status via syslog, without IP, credentials or request targets.
+    access_log off;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
+    error_log  /var/log/nginx/f2b-dash.error.log crit;
 
     server_tokens off;
     add_header X-Frame-Options         "DENY" always;
@@ -2574,29 +2844,42 @@ server {
     add_header Cache-Control           \$xpro_dash_cache always;
     add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; object-src 'none'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
 
-    # Публичная часть: страница входа, стили, скрипт
-    location / {
-        try_files \$uri \$uri/ =404;
+    location = / { try_files /index.html =404; }
+    location ~ ^/assets/(style[.]css|app[.]js|echarts-5[.]6[.]0[.]min[.]js)\$ {
+        try_files \$uri =404;
     }
+    location / { return 404; }
 
-    # Закрытая часть: данные дашборда
-    location /api/ {
-        limit_req zone=f2b_dash burst=10 nodelay;
-        limit_req_status 429;
-        auth_basic           "f2b-dash";
+    proxy_set_header Host \$http_host;
+    proxy_set_header X-Real-IP \$remote_addr;
+    # An older API must reject this proxy during a partial rollback.
+    proxy_set_header X-Xpro-Key "";
+    proxy_set_header X-Xpro-Gateway "$key";
+    proxy_set_header X-Xpro-User \$remote_user;
+    proxy_set_header X-Forwarded-For \$remote_addr;
+    proxy_set_header Forwarded "";
+    proxy_set_header Expect "";
+    proxy_set_header Authorization "";
+    proxy_set_header Cookie "";
+    proxy_http_version 1.1;
+    proxy_set_header Connection close;
+    client_max_body_size 1k;
+    limit_req_status 429;
+    location = /api/login {
+        access_log syslog:server=unix:/dev/log,tag=xpro_security,nohostname xpro_login_event;
+        limit_req zone=xpro_login burst=4 nodelay;
+        limit_req zone=xpro_login_total burst=8 nodelay;
+        auth_basic "f2b-dash";
         auth_basic_user_file ${DASH_HTPASSWD};
-        # 403 вместо 401: форму входа рисует страница, а не серое окно браузера
         error_page 401 =403 @f2b_dash_denied;
-        client_max_body_size 1k;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Xpro-Key "$key";
-        proxy_set_header Authorization "";
-        proxy_http_version 1.1;
-        proxy_set_header Connection "";
+        proxy_pass http://xpro_dashboard_api/api/login;
+    }
+    location ~ ^/api/(summary|unban|logout)\$ {
+        limit_req zone=f2b_dash burst=10 nodelay;
         proxy_pass http://xpro_dashboard_api;
     }
     location @f2b_dash_denied {
+        access_log syslog:server=unix:/dev/log,tag=xpro_security,nohostname xpro_login_event;
         default_type application/json;
         return 403 '{"error":"unauthorized"}';
     }
@@ -2604,6 +2887,12 @@ server {
 }
 EOF
 
+    if [[ -f "$site" ]] && grep -Fq "proxy_pass http://127.0.0.1:${DASH_PORT}/;" "$site"; then
+        sed -i "s|proxy_pass http://127[.]0[.]0[.]1:${DASH_PORT}/;|proxy_pass http://unix:${DASH_SOCKET}:/;|" "$site" || return 1
+    fi
+    if [[ -f "$tmp/old" && -f "$site" ]]; then
+        grep -Fq "proxy_pass http://unix:${DASH_SOCKET}:/;" "$site" || return 1
+    fi
     install -m 600 "$tmp/nginx" "$DASH_NGINX_CONF" || return 1
     if ! nginx -t || { systemctl is-active --quiet nginx && ! systemctl reload nginx; }; then
         if [[ -f "$tmp/old" ]]; then cp -p "$tmp/old" "$DASH_NGINX_CONF"; else rm -f "$DASH_NGINX_CONF"; fi
@@ -2615,27 +2904,21 @@ EOF
 )
 
 dash_revision() {
-    declare -f dash_upgrade dash_backend dash_write_web_files dash_localize | sha256sum | cut -d' ' -f1
+    declare -f dash_upgrade dash_publish dash_backend dash_write_web_files dash_localize | sha256sum | cut -d' ' -f1
 }
 
-# Проверка после apply_nginx: вход с паролем; если nginx не понимает bcrypt — переходим на apr1
+# Verify credentials via the same restricted login endpoint as the browser.
 dash_selftest() {
     local code cfg u="${DASH_USER//\\/\\\\}" p="${DASH_PASS//\\/\\\\}"
     cfg="user = \"${u//\"/\\\"}:${p//\"/\\\"}\""
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 -K - "http://127.0.0.1:${DASH_PORT}/api/summary" <<<"$cfg")
-    if [[ "$code" == "500" ]]; then
-        msg_wrn "Nginx не поддерживает bcrypt — пересоздаю файл паролей в формате apr1." "Nginx does not support bcrypt — recreating the password file in apr1 format."
-        dash_write_htpasswd -m
-        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 -K - "http://127.0.0.1:${DASH_PORT}/api/summary" <<<"$cfg")
-    fi
+    code=$(curl -q --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 6 -K - \
+        -H 'X-Requested-With: XMLHttpRequest' -d '' --unix-socket "$DASH_SOCKET" http://localhost/api/login <<<"$cfg")
     if [[ "$code" == "200" ]]; then
         msg_ok "Дашборд отвечает, вход с логином и паролем работает." "The dashboard responds, login with the username and password works."
     else
         msg_wrn "Дашборд вернул код '${code}' (ожидался 200): см. /var/log/nginx/f2b-dash.error.log" "The dashboard returned code '${code}' (expected 200): see /var/log/nginx/f2b-dash.error.log"
     fi
-    if ss -Hltn "sport = :${DASH_PORT}" 2>/dev/null | grep -vq "127.0.0.1:${DASH_PORT}"; then
-        msg_wrn "Порт ${DASH_PORT} слушается не только на 127.0.0.1!" "Port ${DASH_PORT} is listening not only on 127.0.0.1!"
-    fi
+    [[ "$code" == 200 ]]
 }
 
 # Перевод дашборда на английский. Файлы дашборда пишутся на русском, а при английском
@@ -2658,9 +2941,9 @@ dash_remove_files() {
 dash_write_web_files() {
     cat > "$DASH_ROOT/index.html" <<'DASH_HTML' || return 1
 <!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Fail2ban</title><link rel="stylesheet" href="./assets/style.css"><main><header id='head' hidden><div><h1 id="title"></h1><p id="status"></p></div><div id="actions" hidden><button id="lang">RU / EN</button> <button id="logout"></button> <label><input id="auto" type="checkbox" checked> Auto · 60s</label> <button id="refresh"></button></div></header>
-<form id="login"><h1 id="loginTitle"></h1><p id="subtitle"></p><input id="user" autocomplete="username" required><input id="pass" type="password" autocomplete="current-password" required><p id="loginError" class="bad" role="alert" hidden></p><button id="enter"></button></form>
-<section id="view" hidden><div id="kpis"></div><div class="charts"><article><div class="bar"><h2 id="activity"></h2><select id="period"></select></div><div class="chart" id="bars"></div></article><article><h2 id="distribution"></h2><div class="chart donut" id="pie"></div><table id="jails"></table></article></div><article><div class="bar"><h2 id="blocked"></h2><time id="stamp"></time></div><div class="filters"><input id="search"><select id="filter"></select><span id="found"></span></div><div class="scroll"><table id="rows"></table></div></article></section>
-<dialog id="modal"><h2 id="confirmTitle"></h2><dl id="detail"></dl><p id="warning"></p><button id="cancel"></button> <button id="confirm"></button></dialog><div id="toast" role="status" hidden></div></main><script src="./assets/echarts-5.6.0.min.js"></script><script src="./assets/app.js"></script></html>
+<div id="sky" aria-hidden="true"></div><form id="login" method="post"><span class="brand">✦ &nbsp; xpro</span><h1 id="loginTitle"></h1><p id="subtitle"></p><input id="user" autocomplete="username" required><input id="pass" type="password" autocomplete="current-password" required><p id="loginError" class="bad" role="alert" hidden></p><button id="enter"></button></form>
+<section id="view" hidden><div id="kpis"></div><div class="charts"><article><div class="bar"><h2 id="activity"></h2><select id="period"></select></div><div class="chart" id="bars"></div></article><article><h2 id="distribution"></h2><div class="chart donut" id="pie"></div><table id="jails"></table></article></div><article><div class="bar"><h2 id="blocked"></h2><time id="stamp"></time></div><div class="filters"><input id="search"><select id="filter"></select><span id="found" role="status"></span></div><div class="scroll" tabindex="0"><table id="rows"></table></div><div id="pager" class="bar" hidden><button id="prev"></button><span id="page"></span><button id="next"></button></div></article></section>
+<dialog id="modal" aria-labelledby="confirmTitle"><h2 id="confirmTitle"></h2><dl id="detail"></dl><p id="warning"></p><button id="cancel"></button> <button id="confirm"></button></dialog><div id="toast" role="status" hidden></div></main><script src="./assets/app.js"></script></html>
 DASH_HTML
     cat > "$DASH_ROOT/assets/style.css" <<'DASH_CSS' || return 1
 *{box-sizing:border-box}body{margin:0;background:#000;color:#ededf0;font:15px Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1800px;margin:auto;padding:clamp(16px,4vw,64px)}header,.bar,.filters{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{margin-bottom:28px}h1{font-size:clamp(32px,4vw,56px);letter-spacing:-.05em;margin:0}p,time,dt,th{color:#9999a5}h2{font-size:18px}button,input,select{background:#121216;color:inherit;border:1px solid #33333b;border-radius:7px;padding:9px;font:inherit;max-width:100%}button,select{cursor:pointer}article,#login,dialog{background:#09090b;border:1px solid #1e1e24;border-radius:12px;padding:18px;min-width:0}article:hover{border-color:#2e2e38}article,button{transition:all .22s cubic-bezier(.22,1,.36,1)}#login{display:grid;max-width:360px;gap:12px}[hidden]{display:none!important}#kpis,.charts{display:grid;gap:12px;margin-bottom:12px}#kpis{grid-template-columns:repeat(5,minmax(0,1fr))}.charts{grid-template-columns:1.6fr 1fr}.chart{height:250px}.donut{height:150px}b,time,td,dd{font-family:"JetBrains Mono",ui-monospace,monospace}b{display:block;font-size:26px;margin-top:12px}.ok{color:#52d69c}.bad{color:#ff737f}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:9px 5px;border-bottom:1px solid #1e1e24}.filters{justify-content:flex-start;margin:14px 0}dialog{color:inherit;max-width:min(420px,90vw)}dialog::backdrop{background:#000b}dd{margin:4px 0 12px}#confirm{background:#244fa9}#toast{position:fixed;bottom:20px;right:20px;background:#102019;border:1px solid #36624c;padding:14px;border-radius:8px}.busy:before{content:"";display:inline-block;width:12px;height:12px;border:2px solid #888;border-top-color:transparent;border-radius:50%;animation:spin .7s linear infinite;margin-right:6px}.loading b{background:#202027;color:transparent;animation:pulse 1s alternate infinite}@keyframes pulse{to{opacity:.35}}@keyframes spin{to{transform:rotate(360deg)}}@media(max-width:800px){#kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.charts{grid-template-columns:1fr}#kpis article:first-child{grid-column:span 2}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
@@ -2670,6 +2953,47 @@ h1{font-size:30px}#login p,#status{margin:0 0 8px}input:focus-visible{outline:2p
 #kpis{grid-template-columns:repeat(4,minmax(0,1fr))}article{background:#0a0a0a;border:1px solid #1a1a1a;border-radius:14px}#kpis b{color:#fff}
 #status:before,.badge:before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:currentColor;margin-right:7px}.badge{border-radius:16px}.missing,#found{color:#999}#rows td:last-child button:hover,#confirm:hover{background:#641e29;border-color:#e35e70}
 @media(max-width:800px){#kpis{grid-template-columns:repeat(2,minmax(0,1fr))}#kpis article:first-child{grid-column:auto}}
+:root{color-scheme:dark}
+main{max-width:1500px;padding:clamp(16px,4vw,54px)}
+#sky{position:fixed;inset:0;overflow:hidden;pointer-events:none}
+#sky:before,#sky:after{content:"";position:absolute;inset:-100px;background-image:radial-gradient(circle,#ffffffa8 .8px,transparent 1.4px),radial-gradient(circle,#ffffff55 .6px,transparent 1px);background-position:11px 39px,84px 127px;background-size:173px 197px,137px 113px;animation:drift 48s linear infinite alternate}
+#sky:after{opacity:.55;background-size:239px 139px,109px 223px;animation-duration:72s;animation-direction:alternate-reverse}
+@keyframes drift{to{transform:translate3d(38px,-92px,0)}}
+main:has(#login[hidden]) #sky{display:none}
+main:has(#login:not([hidden])){min-height:100svh}
+#login{position:relative;max-width:400px;padding:clamp(22px,5vw,38px);gap:14px;background:linear-gradient(155deg,#131313,#070707 65%);border-color:#292929;border-radius:22px;box-shadow:0 30px 80px #0009}
+.brand{font-weight:650;letter-spacing:.06em;color:#ddd;margin-bottom:14px}
+#loginTitle{font-size:clamp(25px,6vw,32px);line-height:1.1}
+#login input,#enter{width:100%;min-height:48px;border-radius:11px;padding:12px 15px}
+#login input{background:#060606;border-color:#323232}
+input::placeholder{color:#aaa}
+#enter{margin-top:6px;background:#fafafa}
+button,select{min-height:40px}
+button:hover:not(:disabled){border-color:#aaa;filter:brightness(1.14)}
+button:active:not(:disabled){transform:translateY(1px)}
+button:disabled{opacity:.55;cursor:wait}
+:focus-visible,input:focus-visible{outline:2px solid white;outline-offset:3px}
+article{padding:clamp(14px,2vw,24px);overflow-wrap:anywhere}
+#kpis,.charts{gap:16px;margin-bottom:16px}
+#kpis article{color:#bdbdbd;font-size:14px}
+#kpis b{font-size:clamp(23px,3vw,34px);letter-spacing:-.04em}
+h2{letter-spacing:-.025em;margin:6px 0 14px}
+th,td{padding:12px 7px}#rows td{white-space:nowrap}
+tr:hover td{background:#121212}
+#actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#toast{max-width:calc(100vw - 40px)}
+@media(max-width:600px){input,select{font-size:16px}.filters>*{width:100%}#kpis,.charts{gap:10px}.chart{height:220px}.donut{height:160px}#jails{table-layout:fixed}#jails button{overflow-wrap:anywhere}}
+@media(prefers-reduced-motion:reduce){#sky:before,#sky:after{animation:none}}
+@media(max-width:600px){
+ #actions{display:grid;grid-template-columns:1fr 1fr;width:100%}
+ #kpis article{display:flex;flex-direction:column;justify-content:space-between}
+ #rows,#rows tbody,#rows tr{display:block}
+ #rows tr:first-child{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+ #rows tr+tr{border-top:1px solid #292929;padding:10px 0}
+ #rows td{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border:0;white-space:normal;text-align:right}
+ #rows td:before{content:attr(data-label);font:13px system-ui;color:#aaa;text-align:left}
+ #rows td:last-child button{background:#eee;color:#111;font-weight:600}
+}
 DASH_CSS
     cat > "$DASH_ROOT/assets/app.js" <<'DASH_JS' || return 1
 'use strict';
@@ -2677,41 +3001,102 @@ const $=id=>document.getElementById(id), t=(ru,en)=>document.documentElement.lan
 const palette=['#60a5fa','#2dd4bf','#a78bfa','#fbbf24','#fb7185','#93c5fd'];
 let labels,cols;
 function localize(){
-labels=[t('Активных банов сейчас','Active bans now'),t('Заблокировано за 24ч','Bans in 24h'),t('Всего заблокировано (счётчик)','Total bans (counter)'),t('Активных джейлов','Active jails')];
+labels=[t('Активные баны','Active bans'),t('Заблокировано за 24ч','Bans in 24h'),t('Сумма счётчиков','Total jail counters'),t('Активных джейлов','Active jails')];
 cols=['IP',t('Джейл','Jail'),t('Бан','Banned at'),t('Попытки','Attempts'),t('Действие','Action')];
 const texts={loginTitle:t("Безопасность","Security"),logout:t("Выйти","Sign out"),title:t('Безопасность','Security'),subtitle:t('Fail2ban • Панель управления','Fail2ban • Control panel'),refresh:t('Обновить','Refresh'),enter:t('Войти','Sign in'),activity:t('Активность банов','Ban activity'),distribution:t('Распределение по джейлам','Bans by jail'),blocked:t('Заблокированные IP','Blocked IPs'),confirmTitle:t('Разбанить IP?','Unban IP?'),warning:t('Доступ с этого IP в выбранном джейле будет немедленно восстановлен.','This jail will immediately restore access for this IP.'),cancel:t('Отмена','Cancel'),confirm:t('Да, разбанить','Yes, unban')};
 for(const [id,value] of Object.entries(texts))$(id).textContent=value;
 $('user').placeholder=t('Логин','Username');$('pass').placeholder=t('Пароль','Password');$('search').placeholder=t('Поиск по IP','Search IP');
+for(const id of ['user','pass','search'])$(id).setAttribute('aria-label',$(id).placeholder);
+$('period').setAttribute('aria-label',t('Период','Period'));
+$('filter').setAttribute('aria-label',cols[1]);
 const period=$('period').value||'24';$('period').replaceChildren(option(t('24 часа','24 hours'),24),option(t('7 дней','7 days'),168),option(t('30 дней','30 days'),720));$('period').value=period;
 }
 function node(tag,text){const n=document.createElement(tag);n.textContent=text;return n}
 function button(text,click){const b=node('button',text);b.onclick=click;return b}
 function option(name,value){return new Option(name,value)}
 localize();
-let auth='',data=null,charts,chosen,busy=false,timer;
+let expiry,auth='',data=null,charts,chosen,busy=false,timer;
 const date=s=>s==null?t('нет данных','no data'):new Date(s*1000).toLocaleString(document.documentElement.lang);
 function notify(message,error=false){const n=$('toast');clearTimeout(timer);n.textContent=message;n.className=error?'bad':'ok';n.hidden=false;timer=setTimeout(()=>n.hidden=true,4500)}
-async function request(path,body){const headers={Authorization:'Basic '+auth};if(body)Object.assign(headers,{'Content-Type':'application/json','X-Requested-With':'XMLHttpRequest'});const r=await fetch('./api/'+path,{method:body?'POST':'GET',headers,body:body&&JSON.stringify(body),cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);return r.json()}
+async function request(path,body,basic){
+ const headers={'X-Requested-With':'XMLHttpRequest'};
+ if(basic)headers.Authorization='Basic '+basic;
+ else headers['X-Xpro-Session']=auth;
+ if(body)headers['Content-Type']='application/json';
+ const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),25000);
+ let r;try{r=await fetch('./api/'+path,{signal:controller.signal,method:path==='summary'?'GET':'POST',headers,body:body&&JSON.stringify(body),cache:'no-store',credentials:'omit',redirect:'error'})}finally{clearTimeout(timeout)}
+ if(r.status===403&&!basic){auth='';location.reload();throw Error('HTTP 403')}
+ if(r.status===429)throw Error(t('Слишком много запросов. Повторите позже.','Too many requests. Try again later.'));
+ if(!r.ok)throw Error('HTTP '+r.status);
+ return r.json()
+}
 function row(table,items,tag='td'){const tr=table.insertRow();for(const item of items){const cell=document.createElement(tag);if(item instanceof Node)cell.append(item);else cell.textContent=item;tr.append(cell)}return tr}
-function filter(j){$('filter').value=j;table()}
-function table(){const out=$('rows');out.replaceChildren();row(out,cols,'th');let matches=0;for(const ban of data.bans){const [ip,j,stamp,n]=ban;if(!ip.includes($('search').value)||($('filter').value&&$('filter').value!==j))continue;matches++;row(out,[button(ip,()=>navigator.clipboard.writeText(ip).then(()=>notify(t('IP скопирован','IP copied')))),j,date(stamp),n??t('нет данных','no data'),button(t('Разбанить','Unban'),()=>{chosen=ban;$('detail').replaceChildren();[ip,j,date(stamp),n??t('нет данных','no data')].forEach((v,i)=>$('detail').append(node('dt',cols[i]),node('dd',v)));$('modal').showModal()})]);const cells=out.rows[out.rows.length-1].cells;if(stamp==null)cells[2].className='missing';if(n==null)cells[3].className='missing'}$('found').textContent=t('Найдено: ','Matches: ')+matches}
+let page=0;
+const pageSize=50;
+$('prev').onclick=()=>{page--;table()};
+$('next').onclick=()=>{page++;table()};
+function filter(j){page=0;$('filter').value=j;table()}
+function table(){const out=$('rows');out.replaceChildren();row(out,cols,'th');const query=$('search').value.trim(), jail=$('filter').value;
+ const filtered=data.bans.filter(([ip,j])=>ip.includes(query)&&(!jail||jail===j));
+ const matches=filtered.length,pages=Math.max(1,Math.ceil(matches/pageSize));
+ page=Math.max(0,Math.min(page,pages-1));
+ $('pager').hidden=pages===1;
+ $('page').textContent=(page+1)+' / '+pages;
+ $('prev').disabled=page===0;$('next').disabled=page+1===pages;
+ $('prev').textContent=t('Назад','Previous');$('next').textContent=t('Далее','Next');
+ for(const ban of filtered.slice(page*pageSize,(page+1)*pageSize)){const [ip,j,stamp,n]=ban;row(out,[button(ip,()=>navigator.clipboard.writeText(ip).then(()=>notify(t('IP скопирован','IP copied')))),j,date(stamp),n??t('нет данных','no data'),button(t('Разбанить','Unban'),()=>{chosen=ban;$('detail').replaceChildren();[ip,j,date(stamp),n??t('нет данных','no data')].forEach((v,i)=>$('detail').append(node('dt',cols[i]),node('dd',v)));$('modal').showModal()})]);const cells=out.rows[out.rows.length-1].cells;cols.forEach((name,i)=>cells[i].dataset.label=name);if(stamp==null)cells[2].className='missing';if(n==null)cells[3].className='missing'}$('found').textContent=(matches?t('Найдено: ','Matches: ')+matches:t('Нет записей','No records'))+
+ (data.truncated?t(' · Показаны первые 10 000 адресов',' · Limited to the first 10,000 addresses'):'')}
 function graph(){if(!data)return;const n=Number($('period').value),step=n===24?1:24,values=[],names=[];if(data.hours){const h=data.hours.slice(-n);for(let i=0;i<n;i+=step){values.push(h.slice(i,i+step).reduce((a,b)=>a+b,0));const d=new Date((Math.floor(data.now/3600)-n+1+i)*3600000),pad=v=>String(v).padStart(2,'0');names.push(n===24?pad(d.getHours())+':00':pad(d.getDate())+'.'+pad(d.getMonth()+1))}}
 const tip={trigger:'axis',renderMode:'richText',backgroundColor:'#17171c',textStyle:{color:'#eee'},axisPointer:{type:'cross'}};
 charts[0].setOption({tooltip:tip,grid:{left:40,right:18,bottom:40},xAxis:{type:'category',data:names,axisLabel:{hideOverlap:true}},yAxis:{type:'value',minInterval:1,splitLine:{lineStyle:{color:'#141414'}}},series:[{type:'bar',data:values,itemStyle:{borderRadius:[6,6,0,0],color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:'#3b82f6'},{offset:1,color:'#1d4ed8'}])}}]});
-charts[1].setOption({color:palette,title:{text:String(data.jails.reduce((v,j)=>v+j.current,0)),subtext:t('сейчас','now'),left:'center',top:'center',textStyle:{color:'#fff',fontSize:24},subtextStyle:{color:'#aaa'},itemGap:2},tooltip:{renderMode:'richText'},series:[{type:'pie',radius:['64%','80%'],stillShowZeroSum:false,label:{show:false},data:data.jails.map(j=>({name:j.name,value:j.current}))}]})}
+const totalBans=data.jails.reduce((v,j)=>v+j.current,0);
+const slices=totalBans?data.jails.map(j=>({name:j.name,value:j.current})):[{value:1,itemStyle:{color:'#29292c'}}];
+charts[1].setOption({color:palette,title:{text:data.online?String(totalBans):'—',subtext:totalBans?t('сейчас','now'):'',left:'center',top:'center',textStyle:{color:'#fff',fontSize:24},subtextStyle:{color:'#aaa'},itemGap:2},tooltip:{show:!!totalBans,renderMode:'richText'},series:[{type:'pie',silent:!totalBans,radius:['64%','80%'],label:{show:false},data:slices}]},true)}
 function skeleton(){const k=$('kpis');k.replaceChildren();for(const l of labels){const a=node('article',l);a.append(node('b','—'));k.append(a)}}
-async function refresh(){if(busy)return;busy=true;$('refresh').classList.add('busy');try{data=await request('summary');$('login').hidden=true;$('head').hidden=false;$('view').hidden=false;$('actions').hidden=false;render()}catch(e){handleError(e)}finally{busy=false;$('view').classList.remove('loading');$('refresh').classList.remove('busy')}}
+async function loadCharts(){
+ if(window.echarts)return;
+ await new Promise((resolve,reject)=>{
+  const script=document.createElement('script');
+  script.src='./assets/echarts-5.6.0.min.js';
+  script.onload=resolve;
+  script.onerror=()=>reject(Error(t('Графики недоступны','Charts unavailable')));
+  document.head.append(script)
+ })
+}
+async function refresh(){if(busy)return;busy=true;$('refresh').disabled=true;$('view').setAttribute('aria-busy','true');$('refresh').classList.add('busy');try{await loadCharts();data=await request('summary');$('login').hidden=true;$('head').hidden=false;$('view').hidden=false;$('actions').hidden=false;render()}catch(e){handleError(e)}finally{busy=false;$('refresh').disabled=false;$('view').setAttribute('aria-busy','false');$('view').classList.remove('loading');$('refresh').classList.remove('busy')}}
 function render(){if(!charts){charts=['bars','pie'].map(id=>echarts.init($(id)));charts[1].on('click',e=>filter(e.name));window.addEventListener('resize',()=>charts.forEach(c=>c.resize()))}
 const js=data.jails,total=key=>js.reduce((n,j)=>n+j[key],0);const vals=[total('current'),data.count??t('нет данных','no data'),total('total'),js.length];$('kpis').querySelectorAll('b').forEach((b,i)=>b.textContent=vals[i]);
 $('status').textContent='Fail2ban: '+(data.online?t('активен','active'):t('недоступен','unavailable'));$('status').className=data.online?'ok':'bad';
 const sel=$('filter'),old=sel.value;sel.replaceChildren(option(t('Все джейлы','All jails'),''));const jt=$('jails');jt.replaceChildren();row(jt,[cols[1],t('Сейчас','Current'),t('Счётчик службы','Service total')],'th');for(const j of js){sel.add(option(j.name,j.name));const badge=button(j.name,()=>filter(j.name));badge.className='badge';badge.style.color=palette[(sel.options.length-2)%palette.length];row(jt,[badge,j.current,j.total])}sel.value=js.some(j=>j.name===old)?old:'';$('stamp').textContent=date(data.now);graph();table()
 }
 function handleError(e){if(!$('login').hidden){$('loginError').hidden=false;$('loginError').textContent=e.message==='HTTP 403'?t('Неверный логин или пароль','Invalid username or password'):e.message}else notify(e.message,true)}
-$('login').onsubmit=e=>{e.preventDefault();auth=btoa(Array.from(new TextEncoder().encode($('user').value+':'+$('pass').value),b=>String.fromCharCode(b)).join(''));$('pass').value='';skeleton();$('loginError').hidden=true;$('view').classList.add('loading');refresh()};
-$('period').onchange=graph;$('filter').onchange=table;$('search').oninput=table;$('refresh').onclick=refresh;setInterval(()=>{if(data&&$('auto').checked&&!document.hidden)refresh()},60000);
+$('login').onsubmit=async e=>{
+ e.preventDefault();
+ if($('enter').disabled)return;
+ $('enter').disabled=true;$('enter').classList.add('busy');$('loginError').hidden=true;
+ try{
+  const pending=request('login',null,btoa(Array.from(new TextEncoder().encode($('user').value+':'+$('pass').value),b=>String.fromCharCode(b)).join('')));
+  $('pass').value='';
+  auth=(await pending).token;
+  clearTimeout(expiry);expiry=setTimeout(()=>location.reload(),1800000);
+  skeleton();$('view').classList.add('loading');await refresh();
+  if(data)$('refresh').focus()
+ }catch(err){handleError(err)}finally{$('enter').disabled=false;$('enter').classList.remove('busy')}
+};
+$('period').onchange=graph;$('filter').onchange=$('search').oninput=()=>{page=0;table()};$('refresh').onclick=refresh;setInterval(()=>{if(data&&$('auto').checked&&!document.hidden)refresh()},60000);
 $('cancel').onclick=()=>$('modal').close();$('modal').onclick=e=>{if(e.target===$('modal')&&!$('confirm').disabled)$('modal').close()};$('modal').oncancel=e=>{if($('confirm').disabled)e.preventDefault()};
 $('confirm').onclick=async()=>{const [ip,jail]=chosen;const b=$('confirm');b.disabled=true;$('cancel').disabled=true;b.classList.add('busy');try{await request('unban',{ip,jail});$('modal').close();notify(t('IP '+ip+' разбанен в '+jail,'Unbanned '+ip+' in '+jail));while(busy)await new Promise(r=>setTimeout(r,50));await refresh()}catch(e){notify(e.message,true)}finally{b.disabled=false;$('cancel').disabled=false;b.classList.remove('busy')}};
-$('lang').onclick=()=>{document.documentElement.lang=document.documentElement.lang==='ru'?'en':'ru';localize();skeleton();if(data)render()};$('logout').onclick=()=>location.reload();
+$('lang').onclick=()=>{document.documentElement.lang=document.documentElement.lang==='ru'?'en':'ru';localize();skeleton();if(data)render()};$('logout').onclick=async()=>{
+ $('logout').disabled=true;
+ try{await request('logout');auth='';location.reload()}
+ catch(e){notify(t('Выход не подтверждён. Повторите попытку.','Sign-out failed. Try again.'),true);$('logout').disabled=false}
+};
+document.addEventListener('visibilitychange',()=>{
+ for(const animation of $('sky').getAnimations({subtree:true})){
+  if(document.hidden)animation.pause();else animation.play()
+ }
+});
+window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
 DASH_JS
     chmod 644 "$DASH_ROOT/index.html" "$DASH_ROOT/assets/"{style.css,app.js} || return 1
     dash_localize
@@ -2720,8 +3105,16 @@ DASH_JS
 dash_backend() {
     local dir=/usr/local/lib/xpro-dashboard
     install -d -m 755 "$dir" || return 1
+    if ! getent passwd xpro-dash >/dev/null; then
+        useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin xpro-dash || return 1
+    fi
+    [[ "$(id -u xpro-dash)" != 0 && "$(id -gn xpro-dash)" == xpro-dash &&
+       "$(getent passwd xpro-dash | cut -d: -f6-7)" == /nonexistent:/usr/sbin/nologin ]] || return 1
     cat > "$dir/api.py" <<'DASH_PY' || return 1
 import collections
+import socket
+import socketserver
+import secrets
 import hmac
 import ipaddress
 import json
@@ -2740,7 +3133,8 @@ LIMIT = threading.Lock()
 REQUESTS = collections.deque()
 
 def client(*args):
-    return subprocess.run(['fail2ban-client', *args], shell=False, capture_output=True,
+    return subprocess.run(['/usr/bin/fail2ban-client', *args], shell=False, capture_output=True,
+                          env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C.UTF-8'},
                           text=True, timeout=5, check=True).stdout
 
 def field(output, name):
@@ -2758,21 +3152,30 @@ def history(now, active, database=DATABASE):
         db = sqlite3.connect(database, uri=True, timeout=1)
         try:
             start = (now // 3600 - 719) * 3600
+            deadline = time.monotonic() + 2
+            db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
             count = 0
-            for stamp, in db.execute('SELECT timeofban FROM bans WHERE timeofban BETWEEN ? AND ?', (start, now)):
-                hours[(stamp-start)//3600] += 1
-            count = db.execute('SELECT count(*) FROM bans WHERE timeofban > ? AND timeofban <= ?', (now-86400, now)).fetchone()[0]
-            for jail, ip in active:
-                row = db.execute('SELECT timeofban,data FROM bans WHERE jail=? AND ip=? ORDER BY timeofban DESC LIMIT 1', (jail,ip)).fetchone()
-                if row:
+            for bucket, total, recent in db.execute(
+                    'SELECT CAST((timeofban-?)/3600 AS INTEGER),count(*),sum(timeofban>?) '
+                    'FROM bans WHERE timeofban BETWEEN ? AND ? GROUP BY 1',
+                    (start, now-86400, start, now)):
+                hours[bucket] = total
+                count += recent
+            # Bounded parameter batches, no database query per IP.
+            for offset in range(0, len(active), 300):
+                batch = active[offset:offset+300]
+                query = ('WITH wanted(jail,ip) AS (VALUES '+','.join(['(?,?)']*len(batch))+') '
+                         'SELECT b.jail,b.ip,max(b.timeofban),substr(b.data,1,16384) '
+                         'FROM bans b JOIN wanted w ON w.jail=b.jail AND w.ip=b.ip GROUP BY b.jail,b.ip')
+                for jail, ip, stamp, data in db.execute(query, [x for pair in batch for x in pair]):
                     try:
-                        attempts = json.loads(row[1]).get('failures')
-                    except (ValueError, TypeError, AttributeError):
+                        attempts = json.loads(data).get('failures')
+                    except (ValueError, TypeError, AttributeError, RecursionError):
                         attempts = None
-                    details[jail, ip] = (row[0], attempts if type(attempts) is int else None)
+                    details[jail, ip] = (stamp, attempts if type(attempts) is int else None)
         finally:
             db.close()
-    except sqlite3.Error:
+    except (sqlite3.Error, TypeError, IndexError):
         return None, None, {}
     return hours, count, details
 
@@ -2781,15 +3184,20 @@ def summary():
     online = True
     stats, active = [], []
     try:
+        deadline = time.monotonic() + 10
         for jail in jails():
+            if time.monotonic() >= deadline:
+                raise OSError()
             output = client('status', jail)
             ips = field(output, 'Banned IP list').split()
             active.extend((jail, ip) for ip in ips if ipaddress.ip_address(ip).version == 4)
             stats.append(dict(name=jail, current=int(field(output,'Currently banned')), total=int(field(output,'Total banned'))))
     except (OSError, ValueError, subprocess.SubprocessError):
         online, stats, active = False, [], []
+    truncated = len(active) > 10000
+    active = active[:10000]
     hours, count, details = history(now, active)
-    return dict(now=now, online=online, jails=stats, hours=hours, count=count,
+    return dict(now=now, online=online, truncated=truncated, jails=stats, hours=hours, count=count,
                 bans=[(ip,j,*details.get((j,ip),(None,None))) for j,ip in active])
 
 def target(body, names):
@@ -2809,19 +3217,144 @@ def allowed(now):
         REQUESTS.append(now)
         return True
 
+SESSIONS = {}
+
+def session(token=None, revoke=False):
+    # Only nginx's exact, Basic-authenticated login location can mint a token.
+    st = os.stat('/etc/nginx/.htpasswd-f2b')
+    generation = (st.st_ino, st.st_mtime_ns)
+    with LIMIT:
+        now = time.monotonic()
+        for key, (expires, version) in list(SESSIONS.items()):
+            if expires <= now or version != generation:
+                del SESSIONS[key]
+        if token is None:
+            if len(SESSIONS) >= 32:
+                del SESSIONS[next(iter(SESSIONS))]
+            token = secrets.token_urlsafe(32)
+            SESSIONS[token] = (now + 1800, generation)
+            return token
+        if token not in SESSIONS:
+            return False
+        if revoke:
+            del SESSIONS[token]
+        return True
+
+CHANNEL = None
+RPC_LOCK = threading.Lock()
+CACHE = None
+
+def operation(action, body=None):
+    global CACHE
+    if action == 'summary':
+        if CACHE is None or time.monotonic() >= CACHE[0]:
+            data = summary()
+            CACHE = (time.monotonic()+5, data)
+        return CACHE[1]
+    if action != 'unban':
+        raise ValueError()
+    jail, ip = target(body, jails())
+    CACHE = None
+    return 200 if client('set', jail, 'unbanip', ip).strip() == '1' else 409
+
+def dispatch(action, body=None):
+    with RPC_LOCK:
+        if CHANNEL is None:  # in-process test harness
+            return operation(action, body)
+        CHANNEL.write(json.dumps([action,body]).encode()+b'\n')
+        CHANNEL.flush()
+        response = CHANNEL.readline(4194305)
+        if not response.endswith(b'\n'):
+            raise OSError()
+        result = json.loads(response)
+        if result is None:
+            raise OSError()
+        return result
+
+def broker(stream, send):
+    # Only this process retains access to the Fail2ban socket and database.
+    while True:
+        line = stream.readline(8193)
+        if not line or not line.endswith(b'\n'):
+            return
+        try:
+            action, body = json.loads(line)
+            if action == 'unban' and not allowed(time.monotonic()):
+                result = 429
+            else:
+                result = operation(action,body)
+        except (ValueError, TypeError, RecursionError):
+            result = 400
+        except (OSError, subprocess.SubprocessError):
+            result = None
+        send(json.dumps(result).encode()+b'\n')
+
+class BoundedWorkers(socketserver.ThreadingMixIn):
+    daemon_threads = True
+    slots = threading.BoundedSemaphore(6)
+
+    def process_request(self, request, address):
+        if not self.slots.acquire(False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request,address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request,address)
+        finally:
+            self.slots.release()
+
 class API(BaseHTTPRequestHandler):
+    def handle_expect_100(self):
+        self.send_error(417)
+        return False
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        critical = ('Content-Length','Host','Origin','Referer','Content-Type','X-Xpro-Gateway',
+                    'X-Xpro-User','X-Xpro-Session','X-Requested-With')
+        size = self.headers.get('Content-Length','0')
+        if ('Transfer-Encoding' in self.headers or 'Expect' in self.headers or
+                not self.headers.get('Host') or self.headers.defects or
+                any(len(self.headers.get_all(k,[]))>1 for k in critical) or
+                not re.fullmatch(r'0|[1-9][0-9]{0,3}',size) or int(size)>1024 or
+                (self.path != '/api/unban' and size != '0') or
+                any('\n' in v or '\r' in v for v in self.headers.values())):
+            self.send_error(400)
+            return False
+        return True
+
+    def version_string(self):
+        return 'HTTP'
+
+    def send_error(self, code, message=None, explain=None):
+        self.close_connection = True
+        self.send_response_only(code)
+        self.send_header('Cache-Control','no-store')
+        self.send_header('Content-Length','0')
+        self.send_header('Connection','close')
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass  # never record raw request targets
+
     protocol_version = "HTTP/1.1"
 
     def setup(self):
         super().setup()
-        self.connection.settimeout(75)
+        self.connection.settimeout(8)
 
     def reply(self, status, value):
         data = json.dumps(value).encode()
         self.send_response(status)
-        if status >= 400 or "Transfer-Encoding" in self.headers or (self.command == "GET" and "Content-Length" in self.headers):
-            self.close_connection = True
-            self.send_header("Connection", "close")
+        self.close_connection = True
+        self.send_header("Connection", "close")
         self.send_header('Content-Type','application/json')
         self.send_header('Cache-Control','no-store')
         self.send_header('Content-Length',str(len(data)))
@@ -2829,55 +3362,101 @@ class API(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def trusted(self):
-        return hmac.compare_digest(self.headers.get('X-Xpro-Key','').encode(), os.environ['XPRO_KEY'].encode())
+        return hmac.compare_digest(self.headers.get('X-Xpro-Gateway','').encode(), os.environ['XPRO_KEY'].encode())
 
     def do_GET(self):
         if not self.trusted():
             return self.reply(403,{})
         if self.path != '/api/summary':
             return self.reply(404,{})
-        self.reply(200,summary())
+        try:
+            if not session(self.headers.get('X-Xpro-Session', '')):
+                return self.reply(403,{})
+            self.reply(200,dispatch('summary'))
+        except OSError:
+            self.reply(503,{})
 
     def do_POST(self):
-        status, ip, jail = 403, None, None
+        status, ip, jail, result = 403, None, None, None
         try:
             if not self.trusted():
                 return
-            if self.path != '/api/unban':
+            if self.path not in ('/api/login','/api/logout','/api/unban'):
                 status = 404
                 return
-            if self.headers.get_content_type() != 'application/json' or self.headers.get('X-Requested-With') != 'XMLHttpRequest':
+            if self.headers.get('X-Requested-With') != 'XMLHttpRequest' or 'Transfer-Encoding' in self.headers:
                 return
             for name in ('Origin','Referer'):
                 if name in self.headers:
                     url = urlsplit(self.headers[name])
                     if url.scheme != 'https' or url.netloc != self.headers.get('Host'):
                         return
-            if not allowed(time.monotonic()):
+            if self.path == '/api/login':
+                if not self.headers.get('X-Xpro-User') or self.headers.get('Content-Length','0') != '0':
+                    return
+                status = 200
+                result = {'token': session()}
+                return
+            if not session(self.headers.get('X-Xpro-Session',''), self.path == '/api/logout'):
+                return
+            if self.path == '/api/logout':
+                self.close_connection = True
+                status = 200
+                return
+            if self.headers.get_content_type() != 'application/json':
+                return
+            if CHANNEL is None and not allowed(time.monotonic()):
                 status = 429
                 return
             size = int(self.headers.get('Content-Length','0'))
             if not 0 < size <= 1024:
                 status = 400
                 return
-            jail, ip = target(json.loads(self.rfile.read(size)), jails())
-            status = 200 if client('set', jail, 'unbanip', ip).strip() == '1' else 409
-        except (ValueError, TypeError):
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                raise ValueError()
+            status = dispatch('unban',json.loads(raw))
+        except (ValueError, TypeError, RecursionError):
             status = 400
         except (OSError,subprocess.SubprocessError):
             status = 503
         finally:
-            logging.warning('unban %s',json.dumps(dict(timestamp=int(time.time()),admin=self.headers.get('X-Real-IP'),ip=ip,jail=jail,status=status)))
-            self.reply(status,{'ok':status==200})
+            if self.path in ('/api/unban','/api/logout'):
+                logging.warning('%s status=%d',self.path[5:],status)
+            self.reply(status, result or {'ok':status==200})
 
 if __name__ == '__main__':
-    ThreadingHTTPServer(('127.0.0.1',63035),API).serve_forever()
+    import pwd, grp
+    account = pwd.getpwnam('xpro-dash')
+    if account.pw_uid == 0 or account.pw_gid == 0:
+        raise SystemExit(1)
+    path = '/run/xpro-dashboard/api.sock'
+    class BoundedServer(BoundedWorkers, socketserver.UnixStreamServer):
+        pass
+    server = BoundedServer(path,API)
+    os.chown(path,0,grp.getgrnam('www-data').gr_gid)
+    os.chmod(path,0o660)
+    left, right = socket.socketpair()
+    if os.fork():
+        server.server_close()
+        right.close()
+        broker(left.makefile('rb'),left.sendall)
+        raise SystemExit(1)
+    left.close()
+    os.setgroups([])
+    os.setgid(account.pw_gid)
+    os.setuid(account.pw_uid)
+    if os.geteuid() != account.pw_uid or os.getegid() != account.pw_gid or os.getgroups():
+        raise SystemExit(1)
+    CHANNEL = right.makefile('rwb')
+    server.serve_forever()
 DASH_PY
     if [[ ! -s "$dir/key.env" ]]; then
         local secret
         secret=$(openssl rand -hex 32) || return 1
         (umask 077; printf 'XPRO_KEY=%s\n' "$secret" > "$dir/key.env") || return 1
     fi
+    chown root:root "$dir/key.env" && chmod 600 "$dir/key.env" || return 1
     cat > /etc/systemd/system/xpro-dashboard.service <<'UNIT' || return 1
 [Unit]
 Description=xpro Fail2ban dashboard API
@@ -2893,8 +3472,16 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-RestrictAddressFamilies=AF_INET AF_UNIX
-CapabilityBoundingSet=
+RuntimeDirectory=xpro-dashboard
+RuntimeDirectoryMode=0755
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID
+TasksMax=24
+SyslogIdentifier=xpro_security
 UMask=0077
 
 [Install]
@@ -2928,13 +3515,13 @@ f2b_status() {
 
 # Дописывает актуальные доступы дашборда в файл сводки (его читает пункт меню [7])
 summary_append_dash() {
+    safe_summary || return 1
     {
         echo
         say "Дашборд Fail2ban — обновлено $(date '+%d.%m.%Y %H:%M')" "Fail2ban dashboard — updated $(date '+%d.%m.%Y %H:%M')"
         say "  Ссылка:  https://${MAIN_DOMAIN}/${F2B_PATH}/" "  Link:      https://${MAIN_DOMAIN}/${F2B_PATH}/"
         say "  Логин:   ${DASH_USER}" "  Login:     ${DASH_USER}"
-        echo "$(L "  Пароль:  " "  Password:  ")${DASH_PASS}"      # без echo -e: в пароле могут быть обратные слэши
-    } >> "$SUMMARY_FILE"
+    } | (umask 077; cat >> "$SUMMARY_FILE") || return 1
     chmod 600 "$SUMMARY_FILE"
 }
 
@@ -2948,7 +3535,7 @@ f2b_dash_setup() {
         echo
         say "  Дашборд: https://${MAIN_DOMAIN}/${F2B_PATH}/" "  Dashboard: https://${MAIN_DOMAIN}/${F2B_PATH}/"
         say "  Логин:   ${DASH_USER}" "  Login:     ${DASH_USER}"
-        echo "$(L "  Пароль:  " "  Password:  ")${DASH_PASS}"      # без echo -e: в пароле могут быть обратные слэши
+        echo "$(L "  Пароль (сохраните сейчас): " "  Password (save it now): ")${DASH_PASS}"      # без echo -e: в пароле могут быть обратные слэши
     fi
     DASH_PASS=""
 }
@@ -2980,10 +3567,9 @@ action_f2b() {
             5)  f2b_install ;;
             2)  if [[ -z "$F2B_PATH" ]]; then msg_wrn "Дашборд не установлен." "The dashboard is not installed."; continue; fi
                 dash_ask_credentials
-                if dash_write_htpasswd -B; then
-                    dash_selftest
+                if dash_password_change; then
                     summary_append_dash
-                    echo "$(L "  Логин: " "  Login: ")${DASH_USER}   $(L "Пароль: " "Password: ")${DASH_PASS}"
+                    echo "$(L "  Логин: " "  Login: ")${DASH_USER}   $(L "Пароль (сохраните сейчас): " "Password (save it now): ")${DASH_PASS}"
                 else
                     msg_wrn "Не удалось обновить файл паролей." "Failed to update the password file."
                 fi
@@ -3030,11 +3616,10 @@ collect_install_settings() {
         [[ "$PANEL_USER" =~ ^[A-Za-z0-9_.-]{3,}$ ]] && break
         msg_wrn "Логин: минимум 3 символа, латиница/цифры/._-" "Login: at least 3 characters, Latin letters/digits/._-"
     done
-    PANEL_PASS_GENERATED=n
     while true; do
         read -rsp "$(L "Пароль панели (Enter = сгенерировать): " "Panel password (Enter = generate): ")" PANEL_PASS || input_closed; echo
         if [[ -z "$PANEL_PASS" ]]; then
-            PANEL_PASS=$(gen_random_string 20); PANEL_PASS_GENERATED=y; break
+            PANEL_PASS=$(gen_random_string 20); break
         fi
         local again
         read -rsp "$(L "Повторите пароль: " "Repeat the password: ")" again || input_closed; echo
@@ -3054,7 +3639,7 @@ collect_install_settings() {
     # Старая база (если есть) будет удалена, поэтому её порты и SNI занятыми не считаем
     USED_PORTS=(22 80 443 "$WWW_PORT" "$TARGET_PORT" "$DASH_PORT" 63035 "$FB_H1_PORT" "$FB_H2_PORT"); USED_SNI=()
     PORT80_MODE="open"
-    F2B_PATH=""; GEOIP_ENABLED="n"
+    F2B_PATH=""; GEOIP_ENABLED="n"; ADMIN_MODE=standard
     PANEL_PORT=$(gen_free_port); USED_PORTS+=("$PANEL_PORT")
     SUB_PORT=$(gen_free_port);   USED_PORTS+=("$SUB_PORT")
     PANEL_PATH=$(gen_random_string 14)
@@ -3103,7 +3688,7 @@ install_packages() {
 
 get_server_ip() {
     IP4=$(ip route get 8.8.8.8 2>/dev/null | grep -Po 'src \K\S+')
-    [[ "$IP4" =~ ^[0-9.]+$ ]] || IP4=$(curl -4s --max-time 10 ipv4.icanhazip.com | tr -d '[:space:]')
+    [[ "$IP4" =~ ^[0-9.]+$ ]] || IP4=$(curl -4fsS --max-time 10 https://ipv4.icanhazip.com | tr -d '[:space:]')
 }
 
 check_dns() {
@@ -3123,14 +3708,14 @@ check_dns() {
 # UFW: только SSH, 80, 443. Панель, подписка и inbounds — на loopback за nginx.
 # Старые правила сбрасываются (ufw сам делает их бэкап в /etc/ufw).
 ssh_access_ports() {
-    local listeners sessions ports peer clientport address port extra configured
+    local listeners sessions ports address port extra configured
     listeners=$(ss -H -ltnp) || return 1
     sessions=$(ss -H -tnp state established) || return 1
     # ss -ltnp: state, queues, local. С фильтром state столбца state нет.
     ports=$(awk '/"sshd(-session|-auth)?"/ {p=$4; sub(/^.*:/,"",p); print p}' <<< "$listeners"
         awk '/"sshd(-session|-auth)?"/ {p=($1 ~ /^[0-9]+$/ ? $3 : $4); sub(/^.*:/,"",p); print p}' <<< "$sessions")
     if [[ -n ${SSH_CONNECTION:-} ]]; then
-        read -r peer clientport address port extra <<< "$SSH_CONNECTION"
+        read -r _ _ address port extra <<< "$SSH_CONNECTION"
         [[ -z "$extra" && "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || return 1
         # Этот установщик ниже отключает IPv6 на хосте.
         [[ "$address" != *:* || "$address" == ::ffff:*.* ]] || return 1
@@ -3167,9 +3752,9 @@ setup_firewall() {
     ufw allow 443/tcp >/dev/null
     ufw --force enable >/dev/null || die "Не удалось включить UFW." "Failed to enable UFW."
     if [[ $PORT80_MODE == closed ]]; then
-        msg_ok "UFW: открыты только SSH(${ssh_ports//$'\n'/,}) и 443; порт 80 закрыт." "UFW: only SSH(${ssh_ports//$'\n'/,}) and 443 are open; port 80 is closed."
+        msg_ok "UFW: добавлены правила для SSH(${ssh_ports//$'\n'/,}) и 443; порт 80 закрыт." "UFW: added rules for SSH(${ssh_ports//$'\n'/,}) and 443; port 80 is closed."
     else
-        msg_ok "UFW: открыты только SSH(${ssh_ports//$'\n'/,}), 80, 443." "UFW: only SSH(${ssh_ports//$'\n'/,}), 80 and 443 are open."
+        msg_ok "UFW: добавлены правила для SSH(${ssh_ports//$'\n'/,}), 80, 443." "UFW: added rules for SSH(${ssh_ports//$'\n'/,}), 80 and 443."
     fi
 }
 
@@ -3193,7 +3778,7 @@ _arch() {
 #      которую отдал сам GitHub (api.github.com): зеркало не может подсунуть другой архив;
 #   3) в конце — снова GitHub, уже без порога скорости (медленно, но надёжно).
 # Недокачанный файл не выбрасывается: следующая попытка продолжает с того же места.
-XPRO_MIRRORS="${XPRO_MIRRORS:-https://ghproxy.net/ https://gh-proxy.com/ https://ghfast.top/}"
+XPRO_MIRRORS="${XPRO_MIRRORS:-}"
 XPRO_MIN_SPEED="${XPRO_MIN_SPEED:-153600}"      # байт/с; ниже этого источник считается слишком медленным
 
 # fetch_progress URL ФАЙЛ [МИН_СКОРОСТЬ] — загрузка с докачкой и шкалой (проценты видны всё время)
@@ -3279,7 +3864,16 @@ prepare_panel() {
     fi
     [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || return 1
     download_xui "$tag" "$arch" "$stage/archive" "${digest#sha256:}" "$size" || return 1
-    tar -xzf "$stage/archive" -C "$stage" || return 1
+    python3 - "$stage/archive" <<'ARCHIVE' || return 1
+import sys, tarfile
+from pathlib import PurePosixPath
+with tarfile.open(sys.argv[1], 'r:gz') as archive:
+    for entry in archive:
+        parts = PurePosixPath(entry.name).parts
+        if not parts or parts[0] != 'x-ui' or '..' in parts or not (entry.isdir() or entry.isfile()):
+            raise SystemExit('Unexpected 3x-ui archive member')
+ARCHIVE
+    tar --no-same-owner --no-same-permissions -xzf "$stage/archive" -C "$stage" || return 1
     rm -f -- "$stage/archive"
     local tree="$stage/x-ui" unit=x-ui.service
     [[ -f "$tree/x-ui.service.debian" ]] && unit=x-ui.service.debian
@@ -3290,7 +3884,7 @@ prepare_panel() {
     fi
     "$tree/x-ui" -v >/dev/null || return 1
     cp "$tree/$unit" "$stage/unit" || return 1
-    if ! curl -fsSL --max-time 30 -o "$stage/menu" \
+    if ! curl --proto '=https' --proto-redir '=https' -fsSL --max-time 30 -o "$stage/menu" \
         "https://raw.githubusercontent.com/MHSanaei/3x-ui/$tag/x-ui.sh" || ! bash -n "$stage/menu"; then
         rm -f "$stage/menu"
         msg_wrn "Штатное меню не обновлено." "Stock menu was not updated."
@@ -3307,7 +3901,12 @@ install_panel() {
     fi
     mv -T "$stage/x-ui" "$XUI_DIR" || return 1
     install -m 644 "$stage/unit" /etc/systemd/system/x-ui.service || return 1
-    if [[ -s "$stage/menu" ]]; then install -m 755 "$stage/menu" /usr/bin/x-ui || return 1; fi
+    if [[ -s "$stage/menu" ]]; then
+        local staged_menu
+        staged_menu=$(mktemp /usr/bin/.x-ui.XXXXXXXX) || return 1
+        install -m 755 "$stage/menu" "$staged_menu" && mv -fT "$staged_menu" /usr/bin/x-ui ||
+            { rm -f "$staged_menu"; return 1; }
+    fi
     systemctl daemon-reload && systemctl enable x-ui
 }
 
@@ -3326,7 +3925,10 @@ backup_db() {
 begin_change() {
     local mode="$1" path
     change_dir=$(mktemp -d /root/xpro-change.XXXXXXXX) || return 1
-    change_paths=(/etc/nginx "$STATE_DIR")
+    # Until the snapshot is complete no configuration has been changed.
+    trap 'rm -rf -- "$change_dir"; if [[ -n ${release_stage:-} ]]; then rm -rf -- "$release_stage"; fi' EXIT
+    chmod 700 "$change_dir" || return 1
+    change_paths=(/etc/nginx "$STATE_DIR" "$NGINX_RUNTIME_UNIT")
     if [[ "$mode" == release ]]; then
         change_paths+=(/etc/systemd/system/x-ui.service /usr/bin/x-ui)
 
@@ -3344,7 +3946,8 @@ begin_change() {
         fi
     done
     if [[ -f "$XUIDB" ]]; then backup_db "$change_dir/db" || return 1; fi
-    msg_inf "Снимок: $change_dir" "Snapshot: $change_dir"
+    msg_inf "Создан временный снимок конфигурации для отката: $change_dir (не образ VPS)." \
+            "Temporary configuration snapshot for rollback: $change_dir (not a VPS image)."
     trap 'finish_change $?' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
@@ -3354,6 +3957,7 @@ finish_change() {
     local rc="$1" path
     trap - EXIT INT TERM HUP
     if (( rc != 0 )); then
+        trap 'msg_wrn "Откат не завершён. Сохранены файлы: $change_dir ${release_stage:-}" "Rollback incomplete. Files retained: $change_dir ${release_stage:-}"' EXIT
         msg_wrn "Восстановление из $change_dir" "Restoring from $change_dir"
         if systemctl is-active --quiet x-ui; then systemctl stop x-ui || exit 1; fi
         if [[ -n "${release_stage:-}" && -d "$release_stage/previous" ]]; then
@@ -3381,26 +3985,55 @@ finish_change() {
         if [[ -f "$change_dir/db" ]]; then
             sqlite3 -bail "$XUIDB" ".restore '$change_dir/db'" || exit 1
         fi
+        systemctl daemon-reload || exit 1
         if [[ -n "${release_stage:-}" ]]; then
-            systemctl daemon-reload || exit 1
             if [[ $was_enabled == y ]]; then systemctl enable x-ui || exit 1
             elif systemctl is-enabled --quiet x-ui 2>/dev/null; then systemctl disable x-ui || exit 1; fi
         fi
         if [[ $was_nginx == y ]]; then nginx -t && systemctl reload-or-restart nginx || exit 1
         elif systemctl is-active --quiet nginx; then systemctl stop nginx || exit 1; fi
         if [[ $was_panel == y ]]; then systemctl start x-ui || exit 1; fi
+        trap - EXIT
+        msg_inf "Откат конфигурации завершён." "Configuration rollback completed."
+        if [[ -n ${release_stage:-} ]]; then rm -rf -- "$release_stage"; fi
+        rm -rf -- "$change_dir"
         exit "$rc"
     fi
-    if [[ -n "${release_stage:-}" ]]; then rm -rf -- "$release_stage"; fi
-    # Сохраняем проверенную SQLite-копию после успешного изменения.
+    if [[ ${hc_failed:-0} != 0 ]]; then
+        msg_wrn "Проверка не завершена успешно. Сохранены: $change_dir ${release_stage:-}" \
+                "Health checks failed. Retained: $change_dir ${release_stage:-}"
+        exit 0
+    fi
+    if [[ -n ${release_stage:-} ]]; then rm -rf -- "$release_stage"; fi
     rm -rf -- "$change_dir/files"
     rm -f -- "$change_dir/no-data"
-    [[ -f "$change_dir/db" || -d "$change_dir/old-data" ]] || rmdir "$change_dir"
+    if [[ -d "$change_dir/old-data" ]]; then
+        msg_inf "Данные прежней установки сохранены: $change_dir" "Previous installation data retained: $change_dir"
+    elif [[ -f "$change_dir/db" ]]; then
+        if retain_change_db "$change_dir/db"; then
+            rmdir "$change_dir" || :
+        else
+            msg_wrn "Копия базы оставлена в $change_dir" "Database backup kept in $change_dir"
+        fi
+    else
+        rmdir "$change_dir" || :
+    fi
     exit 0
+}
+
+retain_change_db() {
+    local dest=/root/.xpro-rollback
+    if [[ ! -e "$dest" ]]; then
+        mkdir -m 700 "$dest" && touch "$dest/.managed-by-xpro" || return 1
+    fi
+    [[ -d "$dest" && ! -L "$dest" && -f "$dest/.managed-by-xpro" &&
+       ! -L "$dest/last.sqlite" && "$(stat -c '%u:%a' "$dest")" == 0:700 ]] || return 1
+    chmod 600 "$1" && mv -fT -- "$1" "$dest/last.sqlite"
 }
 
 stage_release() {
     release_stage=$(mktemp -d /usr/local/.xpro-release.XXXXXXXX) || return 1
+    trap 'rm -rf -- "$release_stage"' EXIT
     if ! prepare_panel "$release_stage"; then
         rm -rf -- "$release_stage"
         msg_wrn "Подготовка релиза не удалась." "Release preparation failed."
@@ -3472,7 +4105,7 @@ HC_CODE=""
 # http_code URL [аргументы curl] → код ответа; 000 — соединения нет
 http_code() {
     local u="$1" c; shift
-    c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 "$@" "$u" 2>/dev/null)
+    c=$(curl -q --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 6 "$@" "$u" 2>/dev/null)
     echo "${c:-000}"
 }
 
@@ -3492,12 +4125,16 @@ hc_fail() { printf '%s\n' "  ${ESC}[1;31m✘${ESC}[0m $(L "$@")"; }
 
 healthcheck() {
     local bad=0 ok_re='^(200|30[1278])$' front=(-k --resolve "${MAIN_DOMAIN}:443:127.0.0.1") a ip
+    local admin_front=("${front[@]}")
+    if [[ "$ADMIN_MODE" == local ]]; then admin_front=(--unix-socket /run/xpro-nginx/ssh/admin.sock); fi
     section "Проверка доступности" "Availability check"
 
     # 1. Панель: сама по себе, затем через Nginx
     if wait_http "http://127.0.0.1:${PANEL_PORT}/${PANEL_PATH}/" 60 "$ok_re"; then
         hc_ok "Панель 3x-ui отвечает (127.0.0.1:${PANEL_PORT})" "The 3x-ui panel responds (127.0.0.1:${PANEL_PORT})"
-        if wait_http "https://${MAIN_DOMAIN}/${PANEL_PATH}/" 20 "$ok_re" "${front[@]}"; then
+        if [[ "$ADMIN_MODE" == whitelist ]]; then
+            msg_inf "Whitelist: проверьте панель с доверенного адреса." "Whitelist: verify panel from a trusted address."
+        elif wait_http "https://${MAIN_DOMAIN}/${PANEL_PATH}/" 20 "$ok_re" "${admin_front[@]}"; then
             hc_ok "Панель открывается через Nginx: https://${MAIN_DOMAIN}/${PANEL_PATH}/" \
                   "The panel opens through Nginx: https://${MAIN_DOMAIN}/${PANEL_PATH}/"
         else
@@ -3522,13 +4159,15 @@ healthcheck() {
 
     # 2. Дашборд Fail2ban
     if [[ -n "$F2B_PATH" ]]; then
-        if wait_http "https://${MAIN_DOMAIN}/${F2B_PATH}/" 20 '^200$' "${front[@]}"; then
+        if [[ "$ADMIN_MODE" == whitelist ]]; then
+            msg_inf "Whitelist: проверьте дашборд с доверенного IP." "Whitelist: verify dashboard from a trusted IP."
+        elif wait_http "https://${MAIN_DOMAIN}/${F2B_PATH}/" 20 '^200$' "${admin_front[@]}"; then
             hc_ok "Дашборд Fail2ban открывается: https://${MAIN_DOMAIN}/${F2B_PATH}/" \
                   "The Fail2ban dashboard opens: https://${MAIN_DOMAIN}/${F2B_PATH}/"
         else
             bad=1
             hc_fail "Дашборд Fail2ban не открывается (код ${HC_CODE})" "The Fail2ban dashboard does not open (code ${HC_CODE})"
-            if [[ "$(http_code "http://127.0.0.1:${DASH_PORT}/")" == 200 ]]; then
+            if [[ "$(http_code http://localhost/ --unix-socket "$DASH_SOCKET")" == 200 ]]; then
                 say "      Сам дашборд работает — дело в Nginx: tail -n 20 /var/log/nginx/error.log" \
                     "      The dashboard itself works — the problem is in Nginx: tail -n 20 /var/log/nginx/error.log"
             else
@@ -3568,11 +4207,16 @@ healthcheck() {
                 "Some checks failed — the links above may not open until the cause is fixed."
         return 1
     fi
+    if [[ "$ADMIN_MODE" == whitelist ]]; then
+        msg_inf "Публичный доступ администраторов не проверен." "Public admin access was not tested."
+        return 0
+    fi
     msg_ok "Все адреса отвечают. Если ссылка не открывается у вас в браузере — проверьте фаервол хостинга (порт 443) и DNS." \
            "All endpoints respond. If a link does not open in your browser, check the hosting firewall (port 443) and DNS."
 }
 
 show_results() {
+    safe_summary || return 1
     {
         say "══════════════════════════ Установка завершена ══════════════════════════" "══════════════════════════ Installation complete ══════════════════════════"
         [[ -n "$PROJECT_NAME" ]] && say "Проект: ${PROJECT_NAME}" "Project: ${PROJECT_NAME}"
@@ -3585,7 +4229,7 @@ show_results() {
             say "├─ Дашборд Fail2ban" "├─ Fail2ban dashboard"
             say "│  Ссылка:  https://${MAIN_DOMAIN}/${F2B_PATH}/" "│  Link:      https://${MAIN_DOMAIN}/${F2B_PATH}/"
             say "│  Логин:   ${DASH_USER}" "│  Login:     ${DASH_USER}"
-            echo "$(L "│  Пароль:  " "│  Password:  ")${DASH_PASS}"
+            say "│  Пароль дашборда в файл не записан." "│  Dashboard password is not saved to disk."
         fi
         say "├─ Подписка" "├─ Subscription"
         say "│  Ссылка:  https://${MAIN_DOMAIN}/${SUB_PATH}/<subId>" "│  Link:      https://${MAIN_DOMAIN}/${SUB_PATH}/<subId>"
@@ -3602,9 +4246,9 @@ show_results() {
             say "   Fail2ban: не установлен" "   Fail2ban: not installed"
         fi
         if [[ $PORT80_MODE == closed ]]; then
-            say "   VPN и подписки доступны из любой страны, наружу открыты только SSH и 443 (порт 80 закрыт)." "   VPN and subscriptions are reachable from any country; only SSH and 443 are open (port 80 is closed)."
+            say "   VPN и подписки доступны из любой страны, в UFW добавлены правила для SSH и 443 (порт 80 закрыт)." "   VPN and subscriptions are reachable from any country; UFW rules added for SSH and 443 (port 80 is closed)."
         else
-            say "   VPN и подписки доступны из любой страны, наружу открыты только SSH, 80 и 443." "   VPN and subscriptions are reachable from any country; only SSH, 80 and 443 are open."
+            say "   VPN и подписки доступны из любой страны, в UFW добавлены правила для SSH, 80 и 443." "   VPN and subscriptions are reachable from any country; UFW rules added for SSH, 80 and 443."
         fi
         echo
         say "Подключения:" "Connections:"
@@ -3612,7 +4256,10 @@ show_results() {
         echo
         say "Клиентов добавьте в панели (для VLESS TCP+Reality выберите flow xtls-rprx-vision)." "Add clients in the panel (for VLESS TCP+Reality choose flow xtls-rprx-vision)."
         echo "══════════════════════════════════════════════════════════════════"
-    } | tee "$SUMMARY_FILE"
+    } | (umask 077; tee "$SUMMARY_FILE")
+    if [[ -n "$F2B_PATH" ]]; then
+        echo "$(L "Пароль дашборда (сохраните сейчас): " "Dashboard password (save it now): ")${DASH_PASS}"
+    fi
     chmod 600 "$SUMMARY_FILE"
     msg_ok "Сводка сохранена в ${SUMMARY_FILE}" "Summary saved to ${SUMMARY_FILE}"
 }
@@ -3675,13 +4322,13 @@ action_install() (
 
     # Защита: готовим файлы до сборки конфигурации nginx, чтобы apply_nginx
     # сразу добавил location дашборда и GeoIP-проверку в панель и дашборд.
-    [[ $INSTALL_GEOIP == y ]] && geoip_enable
+    if [[ $INSTALL_GEOIP == y ]]; then geoip_enable || return 1; fi
     if [[ $INSTALL_F2B == y ]]; then
         f2b_install || msg_wrn "Fail2ban не настроен." "Fail2ban is not configured."
-        [[ $INSTALL_DASH == y ]] && dash_install
+        if [[ $INSTALL_DASH == y ]]; then dash_install || return 1; fi
     fi
     apply_nginx
-    [[ -n "$F2B_PATH" ]] && dash_selftest
+    if [[ -n "$F2B_PATH" ]]; then dash_selftest || return 1; fi
     tune_system
     restart_xui
     save_state || return 1
@@ -3690,12 +4337,14 @@ action_install() (
     local hc_failed=0
     healthcheck || hc_failed=1
     echo
-    show_results
+    show_results || return 1
     if (( hc_failed )); then
         msg_wrn "Установка завершена, но проверка доступности нашла проблемы (см. выше). Повторить проверку: меню → Статус служб." \
                 "Installation finished, but the availability check found problems (see above). To re-run it: menu → Service status."
     fi
     DASH_PASS=""
+    if (( ! hc_failed )); then llmnr_offer || msg_wrn "Проверьте настройки DNS." "Check DNS settings."; fi
+    return 0
 )
 
 ###############################################################################
@@ -3992,19 +4641,31 @@ action_modify() (
         old_reality=""
     fi
 
-    build_stream "$V_NET" "$V_SEC" "$sni" "$old_reality"
-    STREAM_JSON=$(jq -ce --argjson old "$old_stream" '
-        if .network != $old.network then .
-        elif .network == "ws" then .wsSettings.path = $old.wsSettings.path
-        elif .network == "xhttp" then .xhttpSettings.path = $old.xhttpSettings.path
-        elif .network == "grpc" then .grpcSettings.serviceName = $old.grpcSettings.serviceName
-        else . end' <<< "$STREAM_JSON") || return 1
-    add_external_proxy "$V_SEC" "$sni"
+    local keep_xhttp=n
+    if [[ "$V_NET" == xhttp ]] && jq -e --arg sec "$V_SEC" '
+        .network == "xhttp" and (.security == (if $sec == "nginx" then "none" else $sec end))
+        ' <<<"$old_stream" >/dev/null; then
+        # Rebuilding this stream would drop custom XHTTP options and host overrides.
+        keep_xhttp=y
+        STREAM_JSON="$old_stream"
+    else
+        build_stream "$V_NET" "$V_SEC" "$sni" "$old_reality"
+        STREAM_JSON=$(jq -ce --argjson old "$old_stream" '
+            if .network != $old.network then .
+            elif .network == "ws" then .wsSettings.path = $old.wsSettings.path
+            elif .network == "xhttp" then .xhttpSettings.path = $old.xhttpSettings.path
+            elif .network == "grpc" then .grpcSettings.serviceName = $old.grpcSettings.serviceName
+            else . end' <<< "$STREAM_JSON") || return 1
+        add_external_proxy "$V_SEC" "$sni"
+    fi
+    validate_candidate "$id" || return 1
     systemctl stop x-ui || return 1
     backup_db "$change_dir/db" || return 1
-    validate_candidate "$id" || return 1
     local hosts fallbacks traffic=""
-    hosts=$(set_host "$id" "$V_SEC" "$sni" "$V_NET") || return 1
+    hosts=""
+    if [[ "$keep_xhttp" != y ]]; then
+        hosts=$(set_host "$id" "$V_SEC" "$sni" "$V_NET") || return 1
+    fi
     fallbacks=$(set_fallback_rows "$id" "$V_SEC" "$old_sec") || return 1
     [[ "$V_PROTO" == "$old_proto" ]] || traffic="DELETE FROM client_traffics WHERE inbound_id=$id;"
     db_tx "UPDATE inbounds SET protocol='$V_PROTO', settings='$(sq "$settings")',
@@ -4032,6 +4693,8 @@ action_uninstall() {
 
     systemctl stop nginx 2>/dev/null || true
     apt-get purge -y 'nginx*' 'libnginx-mod-*' >/dev/null 2>&1 || true
+    rm -f -- "$NGINX_RUNTIME_UNIT"
+    systemctl daemon-reload
     rm -rf /etc/nginx /var/www/html "$SITES_ROOT"
 
     # Fail2ban, дашборд, GeoIP (конфиги nginx уже удалены вместе с /etc/nginx)
@@ -4042,6 +4705,7 @@ action_uninstall() {
     rm -f "$DASH_GEN" "$DASH_CRON" "$GEOIP_UPDATER" "$GEOIP_CRON" "$GEOIP_DB" /run/f2b-dash.lock
 
     # Шифрованный DNS: возвращаем прежние настройки, пока копия resolv.conf ещё лежит в папке состояния
+    llmnr_restore || msg_wrn "Проверьте настройки LLMNR и DNS." "Check LLMNR and DNS settings."
     [[ -f "$DOT_CONF" ]] && dot_disable
 
     rm -rf "$STATE_DIR"
@@ -4121,8 +4785,6 @@ action_access() {
         "  3x-ui panel:       ${ESC}[1;34mhttps://${MAIN_DOMAIN}/${PANEL_PATH}/${ESC}[0m"
     [[ -n "$F2B_PATH" ]] && say "  Дашборд Fail2ban:  ${ESC}[1;34mhttps://${MAIN_DOMAIN}/${F2B_PATH}/${ESC}[0m" \
                                 "  Fail2ban dashboard: ${ESC}[1;34mhttps://${MAIN_DOMAIN}/${F2B_PATH}/${ESC}[0m"
-    say "  Подписка клиента:  https://${MAIN_DOMAIN}/${SUB_PATH}/<id клиента>" \
-        "  Client subscription: https://${MAIN_DOMAIN}/${SUB_PATH}/<client id>"
 
     section "Подключения (сейчас в базе панели)" "Connections (currently in the panel database)"
     list_inbounds
@@ -4132,23 +4794,44 @@ action_access() {
     say "  Клиенты и их ссылки-подписки: главное меню → [2] Управление пользователями" \
         "  Clients and their subscription links: main menu → [2] Manage users"
 
-    # Пароли в базе хранятся только в виде хеша, поэтому показать можно лишь те,
-    # что были записаны в файл сводки при установке и при смене пароля дашборда.
-    section "Логины и пароли (сохранены при установке)" "Logins and passwords (saved at installation)"
-    local pat='(Панель 3x-ui|3x-ui panel|Дашборд Fail2ban|Fail2ban dashboard|Логин:|Login:|Пароль:|Password:)'
-    if [[ ! -s "$SUMMARY_FILE" ]]; then
-        say "  Файл ${SUMMARY_FILE} удалён. Пароль дашборда меняется в настройках, пароль панели — командой x-ui." \
-            "  File ${SUMMARY_FILE} was removed. Change the dashboard password in settings, the panel password with the x-ui command."
-        return
+    if [[ -n "$F2B_PATH" ]]; then
+        section "Дашборд Fail2ban" "Fail2ban dashboard"
+        local login
+        login=$(cut -d: -f1 "$DASH_HTPASSWD" 2>/dev/null | head -1)
+        [[ "$login" =~ ^[A-Za-z0-9._-]{1,32}$ ]] || login="—"
+        say "  Логин: $login" "  Login: $login"
+        say "  Пароль: не хранится в открытом виде." "  Password: not stored in plain text."
+        say "  Смена или сброс: [3] Настройки сервера → [10] Fail2ban и дашборд → [2] Сменить логин и пароль дашборда" \
+            "  Change or reset: [3] Server settings → [10] Fail2ban and the dashboard → [2] Change the dashboard login and password"
     fi
-    grep -E "$pat" "$SUMMARY_FILE" | sed -E 's/((Пароль|Password):[[:space:]]*).*/\1********/'
-    say "  Пароль панели, изменённый потом в самой панели, здесь не обновляется." \
-        "  A panel password changed later inside the panel is not updated here."
-    echo
-    if confirml "Отобразить пароли открытым текстом?" "Show the passwords in plain text?" n; then
-        echo
-        grep -E "$pat" "$SUMMARY_FILE"
+    section "Панель 3x-ui · сохранённые данные" "3x-ui panel · saved credentials"
+    if ! safe_summary || [[ ! -s "$SUMMARY_FILE" ]]; then
+        say "  Сводка недоступна. Сменить пароль панели можно в настройках сервера." \
+            "  Summary unavailable. Change the panel password in Server settings."
+        return 0
     fi
+    panel_credentials masked
+    say "  Смена пароля в самой панели не обновляет сводку." "  Changes made in the panel do not update the summary."
+    if confirml "Показать сохранённые пароли 3x-ui?" "Reveal saved 3x-ui passwords?" n; then
+        panel_credentials reveal
+    fi
+}
+
+safe_summary() {
+    [[ ! -L "$SUMMARY_FILE" ]] || return 1
+    [[ -e "$SUMMARY_FILE" ]] || return 0
+    [[ -f "$SUMMARY_FILE" && "$(stat -c '%u:%h' "$SUMMARY_FILE")" == 0:1 ]] && chmod 600 "$SUMMARY_FILE"
+}
+
+panel_credentials() {
+    # Restrict matches to the four-line panel blocks written by xpro.
+    awk -v mode="$1" '
+        /^(┌─ Панель 3x-ui|┌─ 3x-ui panel|Панель 3x-ui — обновлено |3x-ui panel — updated )/ {start=NR; next}
+        start && NR==start+2 && /^[│ ]*(Логин|Login):/ {print; valid=NR; next}
+        valid && NR==valid+1 && /^[│ ]*(Пароль|Password):/ {
+            if(mode!="reveal") sub(/:.*/,": ********")
+            print
+        }' "$SUMMARY_FILE"
 }
 
 # ─── API панели 3x-ui ────────────────────────────────────────────────────────
@@ -4161,9 +4844,13 @@ api_new_token() {
     local out tok
     out=$("$XUI_DIR/x-ui" setting -getApiToken -tokenName xpro 2>&1)
     tok=$(sed -nE 's/^apiToken:[[:space:]]*//p' <<<"$out" | tail -1)
-    [[ -n "$tok" ]] || return 1
-    mkdir -p "$STATE_DIR"
-    ( umask 077; echo "$tok" > "$API_TOKEN_FILE" )
+    [[ -n "$tok" && "$tok" != *[[:cntrl:]]* ]] || return 1
+    mkdir -p "$STATE_DIR" || return 1
+    local tmp
+    tmp=$(mktemp "$STATE_DIR/.api-token.XXXXXXXX") || return 1
+    if ! printf '%s\n' "$tok" > "$tmp" || ! mv -fT -- "$tmp" "$API_TOKEN_FILE"; then
+        rm -f -- "$tmp"; return 1
+    fi
 }
 
 # api_call МЕТОД ПУТЬ [JSON] → ответ в API_BODY, код HTTP в API_CODE
@@ -4173,9 +4860,10 @@ api_call() {
     for attempt in 1 2; do
         if [[ ! -s "$API_TOKEN_FILE" ]]; then api_new_token || return 1; fi
         tok=$(cat "$API_TOKEN_FILE")
-        local args=(-s --max-time 20 -w '\n%{http_code}' -X "$method" -H "Authorization: Bearer ${tok}")
-        [[ -n "$data" ]] && args+=(-H 'Content-Type: application/json' --data "$data")
-        raw=$(curl "${args[@]}" "$url" 2>/dev/null)
+        [[ -n "$tok" && "$tok" != *[[:cntrl:]]* ]] || return 1
+        local args=(-q --noproxy '*' -s --max-time 20 -w '\n%{http_code}' -X "$method" -H @-)
+        [[ -n "$data" ]] && args+=(-H 'Content-Type: application/json' --data-binary @/dev/fd/3)
+        raw=$(curl "${args[@]}" "$url" <<<"Authorization: Bearer $tok" 3<<<"$data" 2>/dev/null) || return 1
         API_CODE="${raw##*$'\n'}"
         API_BODY="${raw%$'\n'*}"
         [[ "$API_CODE" == 401 || "$API_CODE" == 403 ]] || return 0
@@ -4335,7 +5023,7 @@ PY
 )
 
 action_paths() {
-    local c new
+    local c
     while true; do
         section "Секретные пути" "Secret paths"
         say "  Панель:   /${PANEL_PATH}/" "  Panel:        /${PANEL_PATH}/"
@@ -4369,6 +5057,59 @@ action_paths() {
 # Мера необязательная и выключена по умолчанию. Если после включения имена перестают
 # резолвиться (хостинг режет порт 853), настройка сама откатывается.
 dot_resolves() { timeout 10 getent ahostsv4 github.com >/dev/null 2>&1; }
+
+llmnr_content() { printf '# xpro managed LLMNR\n[Resolve]\nLLMNR=no\n'; }
+
+llmnr_dns_ok() {
+    local i
+    for i in 1 2 3; do
+        dot_resolves && return 0
+        sleep 1
+    done
+    return 1
+}
+
+llmnr_restore() {
+    [[ -e "$LLMNR_CONF" || -L "$LLMNR_CONF" ]] || return 0
+    if [[ -L "$LLMNR_CONF" || ! -f "$LLMNR_CONF" ]] || ! llmnr_content | cmp -s - "$LLMNR_CONF"; then
+        msg_wrn "Изменённый файл LLMNR сохранён." "Modified LLMNR configuration retained."
+        return 0
+    fi
+    rm -f -- "$LLMNR_CONF" || return 1
+    if [[ ${1:-} == rollback ]] || systemctl is-active --quiet systemd-resolved; then
+        systemctl restart systemd-resolved && llmnr_dns_ok || return 1
+    fi
+    return 0
+}
+
+llmnr_offer() (
+    local config tmp
+    systemctl is-active --quiet systemd-resolved 2>/dev/null || return 0
+    [[ ! -e "$LLMNR_CONF" && ! -L "$LLMNR_CONF" ]] || return 0
+    config=$(systemd-analyze cat-config systemd/resolved.conf 2>/dev/null) || return 0
+    [[ -n "$config" ]] || return 0
+    if grep -Eiq '^[[:space:]]*LLMNR[[:space:]]*=' <<<"$config"; then
+        msg_inf "LLMNR уже настроен. Настройки сохранены." "Existing LLMNR configuration retained."
+        return 0
+    fi
+    confirml "Отключить LLMNR (5355)? Не отключайте, если сеть использует локальные имена LLMNR." \
+             "Disable LLMNR (5355)? Keep it enabled if your network relies on LLMNR names." n || return 0
+    dot_resolves || return 1
+    mkdir -p "$(dirname "$LLMNR_CONF")" || return 1
+    tmp=$(mktemp "${LLMNR_CONF}.XXXXXXXX") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    llmnr_content > "$tmp" && chmod 644 "$tmp" && ln "$tmp" "$LLMNR_CONF" || return 1
+    trap 'rm -f -- "$tmp"; llmnr_restore rollback' EXIT
+    trap 'exit 1' HUP TERM INT
+    if systemctl restart systemd-resolved && llmnr_dns_ok; then
+        trap - EXIT
+        rm -f -- "$tmp"
+        msg_ok "LLMNR отключён. DNS отвечает." "LLMNR disabled. DNS resolution succeeded."
+    else
+        msg_wrn "Ошибка проверки DNS. Возвращаю настройки LLMNR." "DNS check failed. Restoring LLMNR settings."
+        return 1
+    fi
+)
 
 dot_enabled() { [[ -f "$DOT_CONF" ]] && systemctl is-active --quiet systemd-resolved 2>/dev/null; }
 
@@ -4505,6 +5246,7 @@ action_panel_auth() {
     fi
     restart_xui
 
+    safe_summary || { msg_wrn "Сводка недоступна." "Summary unavailable."; return 1; }
     # Дописываем в сводку: её показывает пункт «Показать доступы»
     {
         echo
@@ -4512,7 +5254,7 @@ action_panel_auth() {
         say "  Ссылка:  https://${MAIN_DOMAIN}/${PANEL_PATH}/" "  Link:      https://${MAIN_DOMAIN}/${PANEL_PATH}/"
         say "  Логин:   ${user}" "  Login:     ${user}"
         echo "$(L "  Пароль:  " "  Password:  ")${pass}"
-    } >> "$SUMMARY_FILE"
+    } | (umask 077; cat >> "$SUMMARY_FILE") || return 1
     chmod 600 "$SUMMARY_FILE"
 
     msg_ok "Логин и пароль панели изменены." "The panel login and password were changed."
@@ -4592,25 +5334,381 @@ svc_line() {      # ИМЯ_СЛУЖБЫ ПОДПИСЬ
     printf '%s\n' "  $(printf '%-10s' "$2") ${st}"
 }
 
+xray_diagnostics() {
+    local mode="$1" export_report=n
+    if [[ $mode == snapshot ]] && confirml "Сохранить обезличенный JSON в /root?" "Save anonymized JSON in /root?" n; then
+        export_report=y
+    fi
+    python3 - "$export_report" "$mode" "$XLANG" <<'XRAY_DIAG'
+import collections, json, math, os, re, subprocess, sys, tempfile, time
+from pathlib import Path
+
+PROC = Path('/proc')
+BASE = Path('/usr/local/x-ui/bin')
+STATES = 'UNKNOWN ESTABLISHED SYN_SENT SYN_RECV FIN_WAIT1 FIN_WAIT2 TIME_WAIT CLOSE CLOSE_WAIT LAST_ACK LISTEN CLOSING NEW_SYN_RECV'.split()
+
+def fields(path, keys):
+    try:
+        rows = dict(re.findall(r'^(\w+):\s*(\d+)', path.read_text(), re.M))
+    except OSError:
+        rows = {}
+    return {k: int(rows[k]) if k in rows else None for k in keys.split()}
+
+def sockets(proc, fds):
+    ids = set()
+    for fd in fds:
+        try:
+            link = os.readlink(fd)
+            if link.startswith('socket:['):
+                ids.add(link[8:-1])
+        except OSError:
+            continue
+    counts = collections.Counter()
+    missing = []
+    for table in ('tcp','tcp6','udp','udp6'):
+        try:
+            with (proc/'net'/table).open() as rows:
+                next(rows, None)
+                for row in rows:
+                    parts = row.split()
+                    if len(parts) > 9 and parts[9] in ids:
+                        state = int(parts[3],16)
+                        counts['UDP' if table.startswith('udp') else
+                               STATES[state] if state < len(STATES) else 'UNKNOWN'] += 1
+        except OSError:
+            missing.append(table)
+    udp = counts.pop('UDP',0)
+    return dict(TCP=None if any(k.startswith('tcp') for k in missing) else sum(counts.values()),
+                UDP=None if any(k.startswith('udp') for k in missing) else udp,
+                tcp_states=dict(counts), unavailable=missing)
+
+def command(*args):
+    try:
+        return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=6).decode(errors='replace')
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+def config():
+    try:
+        obj = json.loads((BASE/'config.json').read_text())
+        ins = obj['inbounds']
+        level = obj.get('policy',{}).get('levels',{}).get('0',{})
+        routing = obj.get('routing',{})
+        drop = {o.get('tag') for o in obj.get('outbounds',[]) if o.get('protocol')=='blackhole' and o.get('tag')}
+        rules = routing.get('rules',[])
+        private = [i for i,r in enumerate(rules) if r.get('outboundTag') in drop
+                   and 'geoip:private' in (r.get('ip') or [])]
+        freedom = [o for o in obj.get('outbounds',[]) if o.get('protocol')=='freedom']
+        def private_first(outbound):
+            finals = (outbound.get('settings') or {}).get('finalRules') or []
+            return bool(finals and finals[0].get('action')=='block'
+                        and 'geoip:private' in (finals[0].get('ip') or []))
+        return dict(json_valid=True, inbounds=len(ins),
+                    freedom_count=len(freedom),
+                    freedom_private_first=sum(private_first(o) for o in freedom),
+                    private_blackhole_rules=len(private),
+                    first_private_rule_index=private[0] if private else None,
+                    routing_resolves_domains=routing.get('domainStrategy') in ('IPOnDemand','IPIfNonMatch'),
+                    xhttp_nonempty_flow=sum(bool(c.get('flow')) for i in ins
+                        if i.get('streamSettings',{}).get('network')=='xhttp'
+                        for c in i.get('settings',{}).get('clients',[])),
+                    sniffing=sum(bool(i.get('sniffing',{}).get('enabled')) for i in ins),
+                    xhttp=sum(i.get('streamSettings',{}).get('network')=='xhttp' for i in ins),
+                    sections={k: k in obj for k in ('dns','stats','api','log')},
+                    level0={k:level.get(k) if type(level.get(k)) is int else None
+                            for k in ('handshake','connIdle','uplinkOnly','downlinkOnly','bufferSize')})
+    except OSError:
+        return dict(json_valid=None)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return dict(json_valid=False)
+
+def snapshot(light=False):
+    report = dict(timestamp=int(time.time()), system_kB=fields(PROC/'meminfo','MemTotal MemFree MemAvailable Cached SReclaimable SwapTotal SwapFree'),
+                  config=config(), processes=[])
+    uptime = float((PROC/'uptime').read_text().split()[0])
+    for proc in PROC.glob('[0-9]*'):
+        try:
+            name = (proc/'comm').read_text().strip()
+            kind = next((n for n in ('xray','x-ui','nginx','fail2ban-server') if name==n or name.startswith(n+'-')),None)
+            if not kind and name.startswith('python'):
+                if any(line.endswith('/xpro-dashboard.service') for line in (proc/'cgroup').read_text().splitlines()):
+                    kind='dashboard'
+            if not kind:
+                continue
+            start = int((proc/'stat').read_text().rsplit(')',1)[1].split()[19])
+            record = dict(service=kind, pid=int(proc.name), uptime_s=int(uptime-start/os.sysconf('SC_CLK_TCK')))
+            record.update(fields(proc/'status','VmRSS RssAnon VmSwap Threads'))
+            record.update(fields(proc/'smaps_rollup','Pss Anonymous'))
+            try:
+                fds = list((proc/'fd').iterdir())
+            except OSError:
+                fds = None
+            record['fd'] = len(fds) if fds is not None else None
+            if kind == 'xray':
+                if fds is not None:
+                    record.update(sockets(proc,fds))
+                try:
+                    exe = Path(os.readlink(proc/'exe'))
+                except OSError:
+                    exe = Path()
+                if not light and exe.parent == BASE and re.fullmatch(r'xray-linux-[a-zA-Z0-9_-]+',exe.name):
+                    version = re.match(r'Xray\s+([0-9.]{3,24})\b',command(str(exe),'version') or '')
+                    record['version'] = version.group(1) if version else None
+            if int((proc/'stat').read_text().rsplit(')',1)[1].split()[19]) == start:
+                report['processes'].append(record)
+        except (OSError, ValueError, IndexError):
+            continue
+    if light:
+        return report
+    for key, args, pattern in (
+        ('oom_lines', ['-k'], r'out of memory|oom-kill|killed process'),
+        ('xray_error_lines', ['-u','x-ui.service'], r'xray.*(?:error|failed|panic|fatal)')):
+        log = command('journalctl','-b','-n','1000','--no-pager','-o','cat',*args)
+        report[key] = None if log is None else sum(bool(re.search(pattern,l,re.I)) for l in log.splitlines())
+        if key == 'xray_error_lines':
+            groups = ('timeout','refused','too many open files','out of memory','panic','failed')
+            report['recent_xray_errors'] = None if log is None else [
+                next((label for label in groups if label in line.lower()),'other')
+                for line in log.splitlines() if re.search(pattern,line,re.I)][-5:]
+    return report
+
+LANG = 'ru'
+HISTORY = '/root/xpro-memory.jsonl'
+
+def tr(ru,en):
+    return en if LANG=='en' else ru
+
+def number(n):
+    return str(n) if type(n) is int and n>=0 else '—'
+
+def memory(kib):
+    if number(kib)=='—':
+        return '—'
+    for scale,unit in ((1048576,tr('ГиБ','GiB')),(1024,tr('МиБ','MiB'))):
+        if kib>=scale:
+            return f'{kib/scale:.3f} {unit}'
+    return f"{kib} {tr('КиБ','KiB')}"
+
+def duration(seconds):
+    if number(seconds)=='—':
+        return '—'
+    days,seconds=divmod(seconds,86400)
+    hours,seconds=divmod(seconds,3600)
+    minutes,seconds=divmod(seconds,60)
+    return (f"{days} {tr('д','d')} " if days else '')+f'{hours:02}:{minutes:02}:{seconds:02}'
+
+def total(rows,key):
+    values=[row.get(key) for row in rows]
+    if values and all(number(v)!='—' for v in values):
+        return sum(values)
+
+def render(report):
+    def title(name):
+        print(f'\n\033[1;32m── {name} ──\033[0m')
+    def item(label,value):
+        print(f'  {label:<23} {value}')
+    mem=report['system_kB']
+    rows=report['processes']
+    cores=[p for p in rows if p['service']=='xray']
+    title(tr('Система','System'))
+    item(tr('Оперативная память','Total RAM'),memory(mem.get('MemTotal')))
+    item(tr('Доступно','Available'),memory(mem.get('MemAvailable')))
+    item(tr('Swap свободно / всего','Swap free / total'),memory(mem.get('SwapFree'))+' / '+memory(mem.get('SwapTotal')))
+    item(tr('Строки OOM в выборке','Sampled OOM lines'),number(report.get('oom_lines')))
+    if not cores:
+        title('Xray')
+        print(tr('  Процесс не обнаружен.','  No process detected.'))
+    for p in cores:
+        title('Xray')
+        item(tr('Состояние','Status'),tr('процесс обнаружен','process detected'))
+        item(tr('Версия','Version'),p.get('version') or '—')
+        item('PID',number(p['pid']))
+        item(tr('Время работы','Uptime'),duration(p['uptime_s']))
+        for label,key in [('RSS','VmRSS'),('PSS','Pss'),(tr('Анонимная память','Anonymous memory'),'Anonymous'),('Swap','VmSwap')]:
+            item(label,memory(p.get(key)))
+        item(tr('Потоки','Threads'),number(p.get('Threads')))
+        item(tr('Дескрипторы','File descriptors'),number(p.get('fd')))
+        title(tr('Сеть · PID ','Network · PID ')+number(p['pid']))
+        for proto in ('TCP','UDP'):
+            item(proto+tr('-сокеты',' sockets'),number(p.get(proto)))
+        states=p.get('tcp_states',{})
+        for state in dict.fromkeys(['ESTABLISHED','LISTEN','CLOSE_WAIT',*states]):
+            item(state,number(states.get(state,0) if p.get('TCP') is not None else None))
+    title(tr('Память служб','Service memory'))
+    print(tr('  Служба             PID (шт.)         Σ RSS          Σ PSS','  Service           Processes         Σ RSS          Σ PSS'))
+    for key,name in [('xray','Xray'),('x-ui','3x-ui'),('nginx','Nginx'),('fail2ban-server','Fail2ban'),('dashboard',tr('Дашборд','Dashboard'))]:
+        group=[p for p in rows if p['service']==key]
+        count=number(len(group)) if group else '—'
+        print(f"  {name:<18}{count:>8}{memory(total(group,'VmRSS')):>15}{memory(total(group,'Pss')):>15}")
+    print(tr('  RSS повторно учитывает общие страницы. Для сравнения используйте PSS.',
+             '  RSS counts shared pages repeatedly. Compare PSS across services.'))
+    title(tr('Безопасность маршрутизации','Routing security'))
+    cfg=report['config']
+    if not cfg.get('json_valid'):
+        print(tr('  Конфигурация недоступна или некорректна.','  Configuration unavailable or invalid.'))
+    else:
+        item('private → blackhole',number(cfg.get('private_blackhole_rules')))
+        item('freedom.finalRules',number(cfg.get('freedom_private_first'))+' / '+number(cfg.get('freedom_count')))
+        item(tr('XHTTP с заданным flow','XHTTP with flow'),number(cfg.get('xhttp_nonempty_flow')))
+        if not cfg.get('private_blackhole_rules') or cfg.get('freedom_private_first',0)<cfg.get('freedom_count',0):
+            print(tr('  Проверьте ограничения для частных сетей и metadata после DNS.',
+                     '  Review private network and metadata restrictions after DNS resolution.'))
+        print(tr('  Структура правил не подтверждает сетевую изоляцию.','  Rule structure alone cannot confirm network isolation.'))
+    title(tr('Ошибки','Errors'))
+    item(tr('Строки ошибок Xray','Xray error lines'),number(report.get('xray_error_lines')))
+    labels={'timeout':'тайм-аут','refused':'отказ','too many open files':'лимит файлов','out of memory':'нехватка памяти','panic':'panic','failed':'сбой','other':'прочее'}
+    recent=report.get('recent_xray_errors') or []
+    item(tr('Последние категории','Recent categories'),', '.join(tr(labels[k],k) for k in recent if k in labels) or '—')
+    if mem.get('MemTotal') and mem.get('MemAvailable') is not None and mem['MemAvailable']*10<mem['MemTotal']:
+        print(tr('  Доступно менее 10% памяти. Проверьте swap и OOM.','  Less than 10% RAM available. Check swap and OOM.'))
+    print(tr('  Один снимок не доказывает утечку. Сравните PSS, TCP и дескрипторы после простоя.',
+             '  A single sample cannot establish a leak. Compare PSS, TCP and descriptors after idle.'))
+
+def view_history(path):
+    entries=collections.deque(maxlen=12)
+    with open(path,'rb') as stream:
+        for line in stream:
+            try:
+                row=json.loads(line)
+                cores=[p for p in row['processes'] if p['service']=='xray']
+                stamp=time.strftime('%Y-%m-%d %H:%M',time.localtime(row['timestamp']))
+                entries.append((stamp,memory(total(cores,'VmRSS')),memory(total(cores,'Pss')),number(total(cores,'fd'))))
+            except (ValueError,KeyError,TypeError,OverflowError,OSError):
+                continue
+    if not entries:
+        print(tr('Нет записей.','No samples.'))
+        return
+    print(tr('Последние замеры Xray','Recent Xray samples'))
+    print(f"{tr('Время','Time'):<16} {'Σ RSS':>14} {'Σ PSS':>14} {'FD':>7}")
+    for stamp,rss,pss,fd in entries:
+        print(f'{stamp} {rss:>14} {pss:>14} {fd:>7}')
+
+def history_progress(count, started, next_sample, live):
+    now=time.monotonic()
+    elapsed=duration(int(now-started))
+    text=f"{tr('Замеров','Samples')}: {count} · {tr('Прошло','Elapsed')}: {elapsed}"
+    if next_sample is not None:
+        minutes, seconds=divmod(max(0,math.ceil(next_sample-now)),60)
+        text+=f" · {tr('Следующий замер','Next sample')}: {minutes:02d}:{seconds:02d}"
+    if live:
+        width=os.get_terminal_size(sys.stdout.fileno()).columns
+        print('\r\x1b[2K'+text[:max(0,width-1)],end='',flush=True)
+    else:
+        print(text,flush=True)
+
+def record_history(path, limit=4*1024*1024, samples=288, interval=300):
+    import fcntl,stat
+    fd=os.open(path,os.O_WRONLY|os.O_APPEND|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
+    with os.fdopen(fd,'ab',buffering=0) as out:
+        st=os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_uid!=os.geteuid():
+            raise ValueError()
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        os.fchmod(fd,0o600)
+        record_samples(out,path,limit,samples,interval)
+
+def record_samples(out, path, limit, samples, interval):
+    started=time.monotonic()
+    deadline=started+samples*interval
+    live=sys.stdout.isatty() and os.environ.get('TERM')!='dumb'
+    print(tr('Запись запущена','Recording started'),path,flush=True)
+    progress_visible=False
+    try:
+        for index in range(samples):
+            sample_started=time.monotonic()
+            if interval and index and sample_started>=deadline:
+                break
+            line=json.dumps(snapshot(light=True),separators=(',',':')).encode()+b'\n'
+            if os.fstat(out.fileno()).st_size+len(line)>limit:
+                if progress_visible:
+                    print()
+                    progress_visible=False
+                print(tr('Достигнут лимит файла истории.','History file limit reached.'))
+                break
+            if out.write(line)!=len(line):
+                raise OSError()
+            next_sample=sample_started+interval
+            if index+1>=samples or (interval and next_sample>=deadline):
+                next_sample=None
+            progress_visible=live
+            history_progress(index+1,started,next_sample,live)
+            if next_sample is None:
+                break
+            while (remaining:=next_sample-time.monotonic())>0:
+                time.sleep(min(1,remaining) if live else remaining)
+                if live:
+                    history_progress(index+1,started,next_sample,live)
+    finally:
+        if progress_visible:
+            print(flush=True)
+
+def run():
+    if sys.argv[2]=='view':
+        view_history(HISTORY)
+        return
+    if sys.argv[2]=='record':
+        import signal
+        def stop(*args):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGHUP,stop)
+        signal.signal(signal.SIGTERM,stop)
+        try:
+            record_history(HISTORY)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            print(tr('Запись остановлена.','Recording stopped.'))
+        return
+    report=snapshot()
+    render(report)
+    if sys.argv[1]=='y':
+        with tempfile.NamedTemporaryFile(mode='w',dir='/root',prefix='xpro-',suffix='.json',delete=False) as out:
+            json.dump(report,out,indent=2)
+            print(tr('Отчёт сохранён:','Report saved:'),out.name)
+
+if __name__ == '__main__':
+    LANG=sys.argv[3]
+    try:
+        run()
+    except FileNotFoundError:
+        sys.exit(tr('Файл не найден.','File not found.'))
+    except BlockingIOError:
+        sys.exit(tr('Запись уже запущена.','Recording is already running.'))
+    except (OSError,ValueError):
+        sys.exit(tr('Не удалось прочитать или записать данные диагностики.','Unable to read or write diagnostics.'))
+XRAY_DIAG
+}
+
+network_status() {
+    section "Слушающие сетевые порты" "Listening network ports"
+    say "  TCP и UDP · IPv4 и IPv6 · включая loopback и все интерфейсы (*)." \
+        "  TCP and UDP · IPv4 and IPv6 · including loopback and wildcard binds (*)."
+    ss -lntup || msg_wrn "Не удалось получить список сокетов." "Socket list unavailable."
+    say "  Unix-сокеты локальны и не имеют сетевого порта. Список: ss -lx" \
+        "  Unix sockets are local and have no network port. List them with ss -lx."
+    section "Локальный файрвол · правила UFW" "Local firewall · UFW rules"
+    if command -v ufw >/dev/null 2>&1; then
+        ufw status verbose || msg_wrn "Не удалось прочитать UFW." "Unable to read UFW."
+    else
+        say "  UFW не установлен." "  UFW is not installed."
+    fi
+    say "  Доступ из интернета не проверялся. Учитывайте другие правила ядра и фильтры провайдера." \
+        "  Internet reachability was not tested. Other kernel rules and provider filters may apply."
+}
+
 action_status() {
     section "Службы" "Services"
     svc_line nginx    "Nginx"
     svc_line x-ui     "3x-ui"
     svc_line fail2ban "Fail2ban"
-    if command -v ufw >/dev/null 2>&1 && [[ "$(ufw status 2>/dev/null)" == *"Status: active"* ]]; then
-        printf '%s\n' "  $(printf '%-10s' "UFW") ${ESC}[1;32m$(L "включён" "active")${ESC}[0m"
-    else
-        printf '%s\n' "  $(printf '%-10s' "UFW") ${ESC}[1;31m$(L "выключен" "inactive")${ESC}[0m"
-    fi
+    svc_line xpro-dashboard "Dashboard"
 
     section "Версии" "Versions"
     echo "  xpro:   ${XPRO_VERSION}"
     [[ -x "$XUI_DIR/x-ui" ]] && echo "  3x-ui:  $("$XUI_DIR/x-ui" -v 2>/dev/null | head -1)"
     command -v nginx >/dev/null 2>&1 && echo "  nginx:  $(nginx -v 2>&1 | sed 's/^nginx version: //')"
 
-    # Наружу должны смотреть только SSH, 80 и 443 — всё остальное на 127.0.0.1
-    section "Порты, открытые наружу" "Ports listening on external interfaces"
-    ss -Hltn 2>/dev/null | awk '$4 !~ /^(127\.|\[::1\])/ {n=split($4,a,":"); print a[n]}' | sort -un | paste -sd' ' | sed 's/^/  /'
+    network_status
 
     section "Сертификаты" "Certificates"
     local d end
@@ -4632,6 +5730,72 @@ action_status() {
     if [[ -f "$STATE_FILE" && -f "$XUIDB" ]] && load_state 2>/dev/null; then
         healthcheck || true
     fi
+}
+
+status_menu_heading() {
+    clear 2>/dev/null || true
+    box_border "╔" "╗"
+    box_line "xpro v${XPRO_VERSION} — Secure VPN Deploy" "1;37"
+    box_border "╚" "╝"
+    section "$@"
+}
+
+status_menu_item() {
+    say "  ${ESC}[1;32m[$1]${ESC}[0m $2" "  ${ESC}[1;32m[$1]${ESC}[0m $3"
+}
+
+action_xray_menu() {
+    local choice
+    while true; do
+        status_menu_heading "Диагностика Xray и памяти" "Xray and memory diagnostics"
+        status_menu_item 1 "🔎 Текущая диагностика Xray" "🔎 Current Xray diagnostics"
+        status_menu_item 2 "⏺  Запустить запись истории памяти" "⏺  Start recording memory history"
+        status_menu_item 3 "📈 Просмотреть историю" "📈 View history"
+        status_menu_item 4 "🗑  Удалить историю" "🗑  Delete history"
+        status_menu_item 0 "↩  Назад" "↩  Back"
+        read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" choice || return 0
+        case "${choice//[[:space:]]/}" in
+            1) xray_diagnostics snapshot; pause || return 0 ;;
+            2)
+                say "  Каждые 5 минут · до 24 ч · до 4 МиБ. Ctrl+C останавливает запись." \
+                    "  Every 5 minutes · up to 24h · up to 4 MiB. Press Ctrl+C to stop recording."
+                xray_diagnostics record
+                pause || return 0
+                ;;
+            3) xray_diagnostics view; pause || return 0 ;;
+            4)
+                if confirml "Удалить /root/xpro-memory.jsonl?" "Delete /root/xpro-memory.jsonl?" n; then
+                    if rm -f -- /root/xpro-memory.jsonl; then
+                        msg_ok "История очищена." "History cleared."
+                    else
+                        msg_wrn "Не удалось удалить историю." "Unable to delete history."
+                    fi
+                    pause || return 0
+                fi
+                ;;
+            0) return 0 ;;
+            "") ;;
+            *) msg_wrn "Выберите номер из списка." "Choose a number from the list."; pause || return 0 ;;
+        esac
+    done
+}
+
+action_status_menu() {
+    local choice
+    while true; do
+        status_menu_heading "Статус служб" "Service status"
+        status_menu_item 1 "📋 Общая проверка служб" "📋 General service check"
+        status_menu_item 2 "📊 Диагностика Xray и памяти" "📊 Xray and memory diagnostics"
+        status_menu_item 0 "↩  Назад" "↩  Back"
+        read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" choice || return 0
+        case "${choice//[[:space:]]/}" in
+            1) action_status; pause || return 0 ;;
+            2) action_xray_menu ;;
+            0) return 0 ;;
+            "") ;;
+            *) msg_wrn "Выберите номер из списка." "Choose a number from the list."; pause || return 0 ;;
+        esac
+    done
 }
 
 # ─── [5] Обновления ──────────────────────────────────────────────────────────
@@ -4763,6 +5927,7 @@ show_menu() {
     if load_state 2>/dev/null; then
         # Ссылок на панель и дашборд в шапке нет: секретные пути не должны светиться на экране
         # при каждом запуске (скриншоты, чужие глаза). Они показываются только в пункте [1].
+        echo "  $(L "Доступ администратора" "Admin access"): $(admin_mode_name)"
         [[ $GEOIP_ENABLED == y ]] && say "  GeoIP:   ${ESC}[1;32mвключён${ESC}[0m (панель и дашборд — только ${GEOIP_ALLOW_COUNTRY} и whitelist)" "  GeoIP:     ${ESC}[1;32menabled${ESC}[0m (panel and dashboard — only ${GEOIP_ALLOW_COUNTRY} and the whitelist)"
     fi
     echo
@@ -4884,7 +6049,7 @@ check_update() {
     [[ "$remote" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
     self=$(xpro_self)
     if [[ "$remote" == "$XPRO_VERSION" ]]; then
-        if ! cmp -s "$tmp" "$self"; then UPDATE_KIND=patch; UPDATE_VERSION="$remote"; fi
+        if ! cmp -s "$tmp" "$self"; then UPDATE_KIND="patch"; UPDATE_VERSION="$remote"; fi
     elif [[ "$(printf '%s\n' "$remote" "$XPRO_VERSION" | sort -V | tail -1)" == "$remote" ]]; then
         UPDATE_KIND=version; UPDATE_VERSION="$remote"
     fi
@@ -4932,7 +6097,7 @@ main_menu() {
             1) if [[ $INSTALLED == y ]]; then action_access; else action_install; fi; pause ;;
             2) if [[ $INSTALLED == y ]]; then action_users; else msg_wrn "Этот пункт появится после установки 3x-ui (пункт [1])." "This item appears after 3x-ui is installed (item [1])."; sleep 2; fi ;;
             3) action_settings ;;
-            4) action_status;    pause ;;
+            4) action_status_menu ;;
             5) action_updates ;;
             0|q|Q) exit 0 ;;
             "") ;;                                  # пустой Enter — просто показать меню снова
@@ -4966,8 +6131,10 @@ if [[ -f "$GEOIP_UPDATER" ]] && ! grep -Fq 'get_with_prefix_len' "$GEOIP_UPDATER
     write_geoip_updater || die "Ошибка обновления GeoIP cron." "Failed to update GeoIP cron."
 fi
 load_lang || choose_lang       # язык спрашивается один раз, при первом запуске
+nginx_socket_migrate || die "Не удалось перенести Unix-сокеты Nginx. Проверьте журнал nginx." \
+                           "Nginx Unix socket migration failed. Check the nginx journal."
 if [[ -f "$DASH_NGINX_CONF" && -f "$DASH_HTPASSWD" && "$(cat /usr/local/lib/xpro-dashboard/revision 2>/dev/null)" != "$(dash_revision)" ]]; then
-    dash_upgrade || die "Ошибка обновления дашборда." "Dashboard upgrade failed."
+    dash_upgrade || msg_wrn "Ошибка обновления дашборда. Проверьте восстановление." "Dashboard upgrade failed. Verify recovery."
 fi
 install_xpro
 if [[ -f "$STATE_FILE" && ! -f "$STATE_DIR/acme-wave2-ready" ]]; then
