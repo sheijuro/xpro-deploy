@@ -88,6 +88,15 @@ http {{
         assert not runtime.exists()
         systemctl('start', unit)
         def verify():
+            # The fixture runs nginx in the foreground with systemd's default
+            # Type=simple. A completed start can precede either Unix bind.
+            for _ in range(40):
+                if gateway.is_socket() and admin.is_socket():
+                    break
+                time.sleep(.1)
+            else:
+                systemctl('status', '--no-pager', unit, check=False)
+                raise AssertionError(f'Unix listeners unavailable: gateway={gateway.is_socket()}, admin={admin.is_socket()}')
             systemctl('is-active', '--quiet', unit)
             for path, mode in ((gateway.parent, 0o750), (admin.parent, 0o700)):
                 assert path.stat().st_mode & 0o777 == mode
