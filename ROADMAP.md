@@ -2,6 +2,8 @@
 
 Ниже — исследовательские задачи и предложения. Сроки и гарантии реализации не установлены. Текущие возможности описаны в [README](README.md) и [README.en.md](README.en.md).
 
+Для локального кандидата 1.8.0 подготовлены профили, ограниченный выбор fingerprint и режимов XHTTP REALITY, диагностика маршрутов и сравнение серий памяти. Для продвижения кандидата нужны реальная серверная матрица, проверка подписок и ручные испытания iOS. [Матрица](docs/TRANSPORT_TESTS.md) · [Приёмка на iPhone](docs/IOS_TROUBLESHOOTING.md)
+
 | Направление | Что проверить |
 | --- | --- |
 | XHTTP и uTLS | Сопоставить Advanced XHTTP и конфигурацию uTLS fingerprint с версиями серверов и клиентов. Проверить формат экспорта, сохранение существующих профилей и запасной путь обновления |
@@ -14,4 +16,4 @@
 
 ## English summary
 
-Research proposals cover additional XHTTP settings, configurable uTLS fingerprints, TLS and REALITY diagnostics, a client and transport compatibility matrix, behavior under network filtering, alternate connections, resource monitoring, backup and recovery drills, and signed releases. Evaluate interoperability, operational cost, and rollback before committing to a change. See [Contributing](CONTRIBUTING.md) to propose work.
+The local 1.8.0 candidate adds connection profiles, a limited selection of fingerprints and XHTTP REALITY modes, route diagnostics, and memory series. The release still needs external VPS acceptance, subscription import checks, and hands-on iOS testing. Future work covers additional XHTTP/XMUX controls, network resilience, resource measurements, recovery drills, and release signatures. [Transport matrix](docs/TRANSPORT_TESTS.md) · [iPhone acceptance](docs/IOS_TROUBLESHOOTING.md)

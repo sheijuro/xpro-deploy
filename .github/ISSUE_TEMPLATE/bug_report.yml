@@ -1,0 +1,66 @@
+name: Bug report · Ошибка
+description: Report a reproducible problem with xpro. Use SECURITY.md for vulnerabilities.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Read [SECURITY.md](https://github.com/sheijuro/xpro-deploy/security/policy) before reporting a vulnerability. Remove credentials, tokens, private URLs, UUIDs, keys, client IPs, and personal data from logs and screenshots.
+  - type: input
+    id: xpro
+    attributes:
+      label: xpro version or commit · Версия или коммит
+      placeholder: "1.7.0, commit if available"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and architecture · ОС и архитектура
+      placeholder: "Debian 12, amd64"
+    validations:
+      required: true
+  - type: input
+    id: panel
+    attributes:
+      label: 3x-ui version · Версия 3x-ui
+      description: Enter the version, or write "not installed" if appropriate.
+    validations:
+      required: true
+  - type: input
+    id: xray
+    attributes:
+      label: Xray-core version · Версия Xray
+      description: Enter the active core version, or write "not installed" if appropriate.
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Problem · Описание ошибки
+      description: Describe the affected operation. Include the client, transport, or admin mode if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce · Шаги воспроизведения
+      description: List the steps using placeholders instead of private addresses or links.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result · Ожидаемый результат
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result · Фактический результат
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized diagnostics · Обезличенная диагностика
+      description: Attach relevant redacted excerpts or the reviewed JSON report. Omit raw SQLite, full nginx configuration and subscription data.

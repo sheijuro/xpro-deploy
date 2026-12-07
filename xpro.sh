@@ -34,7 +34,8 @@ export LC_ALL=C.UTF-8
 set -uo pipefail
 
 # ─── Константы ───────────────────────────────────────────────────────────────
-XPRO_VERSION="1.7.0"     # номер версии: показывается в шапке меню, совпадает с тегом релиза на GitHub
+XPRO_VERSION="1.8.0"
+XPRO_DISPLAY_VERSION="${XPRO_VERSION}-rc.1"
 XUIDB="/etc/x-ui/x-ui.db"
 XUI_DIR="/usr/local/x-ui"
 STATE_DIR="/etc/xpro"
@@ -128,8 +129,16 @@ choose_lang() {
     echo "  Язык / Language:"
     say "    1) Русский"
     say "    2) English"
-    read -rp "  [1]: " c || input_closed
-    case "$c" in 2) XLANG="en" ;; *) XLANG="ru" ;; esac
+    [[ ${1:-} == back ]] && say "    [0] Назад" "    [0] Back"
+    while true; do
+        read -rp "  [1]: " c || input_closed
+        case "${c//[[:space:]]/}" in
+            1|"") XLANG=ru; break ;;
+            2) XLANG=en; break ;;
+            0) [[ ${1:-} == back ]] && return 0 ;;
+            *) msg_wrn "Выберите номер из списка." "Choose a number from the list." ;;
+        esac
+    done
     if [[ -f "$DASH_NGINX_CONF" && -f "$DASH_ROOT/index.html" ]]; then dash_localize || return 1; fi
     printf '%s\n' "$XLANG" > "$LANG_FILE"
 }
@@ -305,9 +314,10 @@ padr() {
 # Соответствие «номер → ID в базе» хранится в INB_IDS, им пользуется pick_inbound.
 INB_IDS=()
 list_inbounds() {
-    local n=0 id remark port proto net sec
+    local n=0 id remark port proto net sec column="№" width=4
     INB_IDS=()
-    echo "  $(padr "№" 4)$(padr "$(L "Название" "Name")" 22)$(padr "$(L "Порт" "Port")" 8)$(padr "$(L "Протокол" "Protocol")" 13)$(padr "$(L "Сеть" "Net")" 7)$(L "Защита" "Security")"
+    if [[ ${1:-} == ids ]]; then column="ID"; width=8; fi
+    echo "  $(padr "$column" "$width")$(padr "$(L "Название" "Name")" 22)$(padr "$(L "Порт" "Port")" 8)$(padr "$(L "Протокол" "Protocol")" 13)$(padr "$(L "Сеть" "Net")" 7)$(L "Защита" "Security")"
     # Флаги стран в названии превращаются в буквы кода (🇫🇮 → FI): многие терминалы флаги
     # не рисуют, и из-за них таблица разъезжалась.
     # Подключение, созданное в панели не на 127.0.0.1, через Nginx не идёт и снаружи закрыто фаерволом —
@@ -315,7 +325,9 @@ list_inbounds() {
     while IFS=$'\t' read -r id remark port proto net sec; do
         [[ -n "$id" ]] || continue
         n=$((n + 1)); INB_IDS+=("$id")
-        echo "  $(padr "$n" 4)$(padr "$remark" 22)$(padr "$port" 8)$(padr "$proto" 13)$(padr "$net" 7)${sec}"
+        column="$n"
+        [[ ${1:-} == ids ]] && column="$id"
+        echo "  $(padr "$column" "$width")$(padr "$remark" 22)$(padr "$port" 8)$(padr "$proto" 13)$(padr "$net" 7)${sec}"
     done < <(all_inbounds_json | jq -r --arg via "$(L "TLS через nginx" "TLS via nginx")" \
         --arg ext "$(L "[не на 127.0.0.1 — снаружи недоступно]" "[not on 127.0.0.1 — unreachable from outside]")" '.[]
         | ((.stream_settings | fromjson?) // {}) as $s
@@ -545,45 +557,192 @@ make_remark() {
 # needs_sni SEC — нужен ли подключению собственный домен (маршрутизация по SNI)
 needs_sni() { [[ "$1" == reality || "$1" == tls ]]; }
 
-# choose_variant → V_PROTO (vless|trojan|shadowsocks), V_NET (tcp|ws|grpc|xhttp), V_SEC (reality|tls|nginx)
 choose_variant() {
-    local p t via own
-    via=$(L "через nginx, основной домен" "via nginx, main domain")
-    own=$(L "свой домен и сертификат" "own domain and certificate")
-
-    say "  Протокол:" "  Protocol:"
-    say "    1) VLESS"
-    say "    2) Trojan"
-    say "    3) Shadowsocks (2022-blake3-aes-256-gcm)"
+    local profile protection
     while true; do
-        askl p "  Выбор" "  Choice" "1"
-        [[ "$p" =~ ^[123]$ ]] && break
-        msg_wrn "Введите 1, 2 или 3." "Enter 1, 2 or 3."
-    done
-    case "$p" in 1) V_PROTO=vless ;; 2) V_PROTO=trojan ;; 3) V_PROTO=shadowsocks ;; esac
+        section "🔌 Профили подключений" "🔌 Connection profiles"
+        say "    [1] VLESS + TCP"
+        say "    [2] VLESS + gRPC"
+        say "    [3] VLESS + XHTTP"
+        say "    [4] Расширенный режим" "    [4] Advanced mode"
+        say "    [0] Назад" "    [0] Back"
+        askl profile "  Выбор" "  Choice" 1
+        case "$profile" in
+            1) V_NET=tcp ;;
+            2) V_NET=grpc ;;
+            3) V_NET=xhttp ;;
+            4) if choose_advanced_variant "${1:-}"; then return 0; fi; continue ;;
+            0) return 1 ;;
+            *) msg_wrn "Выберите номер из списка." "Choose a number from the list."; continue ;;
+        esac
 
+        while true; do
+            say "    [1] REALITY"
+            if [[ $V_NET == tcp ]]; then
+                say "    [2] TLS (свой домен и сертификат)" "    [2] TLS (dedicated domain and certificate)"
+            else
+                say "    [2] TLS (через Nginx, основной домен)" "    [2] TLS (via Nginx, main domain)"
+            fi
+            say "    [0] Назад" "    [0] Back"
+            askl protection "  Защита" "  Security" 1
+            case "$protection" in
+                1) V_SEC=reality ;;
+                2) if [[ $V_NET == tcp ]]; then V_SEC=tls; else V_SEC=nginx; fi ;;
+                0) break ;;
+                *) msg_wrn "Выберите номер из списка." "Choose a number from the list."; continue ;;
+            esac
+            V_PROTO=vless
+            if choose_profile_settings "${1:-}"; then return 0; fi
+        done
+    done
+}
+
+valid_fingerprint() {
+    case "$1:${2}" in
+        chrome:reality|firefox:reality|chrome:tls|firefox:tls|safari:tls|ios:tls|android:tls|edge:tls) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+valid_xhttp_mode() {
+    case "$1:$2:$3" in
+        auto:xhttp:reality|packet-up:xhttp:reality|stream-up:xhttp:reality|stream-one:xhttp:reality) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Nginx-terminated profiles use host/externalProxy subscription overrides.
+choose_profile_settings() {
+    local old_stream="${1:-}" choice current
+    V_FP=""; V_XHTTP_MODE=""
+    needs_sni "$V_SEC" || return 0
+    if [[ -n "$old_stream" ]]; then
+        current=$(jq -r --arg sec "$V_SEC" '
+            if .security == $sec then .[$sec + "Settings"].settings.fingerprint // empty
+            else empty end | select(type=="string")' <<<"$old_stream") || return 1
+        if valid_fingerprint "$current" "$V_SEC"; then
+            say "  Fingerprint подключения: ${current}" "  Inbound fingerprint: ${current}"
+        else
+            say "  Стандарт для новой записи: ${FINGERPRINT}. Сохранённое значение доступно в панели." \
+                "  New inbound default: ${FINGERPRINT}. Check the panel for any existing value."
+        fi
+    fi
+    while true; do
+        V_FP=""; V_XHTTP_MODE=""
+        say "    [1] Стандартные настройки" "    [1] Standard settings"
+        say "    [2] Расширенные настройки" "    [2] Advanced settings"
+        say "    [0] Назад" "    [0] Back"
+        askl choice "  Настройки" "  Settings" 1
+        case "$choice" in
+            1) return 0 ;;
+            2) if choose_advanced_settings "$old_stream"; then return 0; fi ;;
+            0) return 1 ;;
+            *) msg_wrn "Выберите номер из списка." "Choose a number from the list." ;;
+        esac
+    done
+}
+
+choose_advanced_settings() {
+    local old_stream="$1" choice mode
+    say "  Клиентский TLS fingerprint. Настройки адресов могут задать свой отпечаток." \
+        "  Client TLS fingerprint. Address overrides may specify their own fingerprint."
+    say "  chrome (Chromium), firefox (Firefox)"
+    if [[ $V_SEC == tls ]]; then
+        say "  safari (Safari), ios (iOS), android (OkHttp), edge (Edge)"
+    fi
+    say "  default — ${FINGERPRINT}. Enter — сохранить. 0 — назад." \
+        "  default — ${FINGERPRINT}. Enter — keep current. 0 — back."
+    while true; do
+        askl choice "  Fingerprint" "  Fingerprint"
+        case "$choice" in
+            "") break ;;
+            0) return 1 ;;
+            default) choice="$FINGERPRINT" ;;
+        esac
+        if valid_fingerprint "$choice" "$V_SEC"; then
+            V_FP="$choice"
+            break
+        fi
+        msg_wrn "Выберите указанный fingerprint." "Choose a listed fingerprint."
+    done
+    valid_xhttp_mode auto "$V_NET" "$V_SEC" || return 0
+    if [[ -n "$old_stream" ]]; then
+        mode=$(jq -r 'select(.network=="xhttp" and .security=="reality")
+            | .xhttpSettings.mode // "auto"' <<<"$old_stream") || return 1
+        if valid_xhttp_mode "$mode" "$V_NET" "$V_SEC"; then
+            say "  Режим XHTTP: ${mode}" "  XHTTP mode: ${mode}"
+        fi
+    fi
+    say "  auto (стандарт), packet-up, stream-up, stream-one" \
+        "  auto (default), packet-up, stream-up, stream-one"
+    say "  Enter — сохранить. 0 — назад." "  Enter — keep current. 0 — back."
+    while true; do
+        askl mode "  Режим XHTTP" "  XHTTP mode"
+        case "$mode" in
+            "") return 0 ;;
+            0) return 1 ;;
+        esac
+        if valid_xhttp_mode "$mode" "$V_NET" "$V_SEC"; then
+            V_XHTTP_MODE="$mode"
+            return 0
+        fi
+        msg_wrn "Выберите указанный режим XHTTP." "Choose a listed XHTTP mode."
+    done
+}
+
+# The advanced menu retains the protocol and transport combinations from 1.7.0.
+choose_advanced_variant() {
+    local p
+    while true; do
+        say "  Протокол:" "  Protocol:"
+        say "    [1] VLESS"
+        say "    [2] Trojan"
+        say "    [3] Shadowsocks (2022-blake3-aes-256-gcm)"
+        say "    [0] Назад" "    [0] Back"
+        askl p "  Выбор" "  Choice" "1"
+        case "$p" in
+            1) V_PROTO=vless ;;
+            2) V_PROTO=trojan ;;
+            3) V_PROTO=shadowsocks ;;
+            0) return 1 ;;
+            *) msg_wrn "Выберите номер из списка." "Choose a number from the list."; continue ;;
+        esac
+        while choose_advanced_transport; do
+            if choose_profile_settings "$1"; then return 0; fi
+        done
+    done
+}
+
+choose_advanced_transport() {
+    local t via own
+    via=$(L "через Nginx, основной домен" "via Nginx, main domain")
+    own=$(L "свой домен и сертификат" "dedicated domain and certificate")
     say "  Транспорт и защита:" "  Transport and security:"
     if [[ $V_PROTO == shadowsocks ]]; then
-        say "    1) WebSocket + TLS (${via})"
-        say "    2) gRPC      + TLS (${via})"
-        say "    3) XHTTP     + TLS (${via})"
+        say "    [1] WebSocket + TLS (${via})"
+        say "    [2] gRPC      + TLS (${via})"
+        say "    [3] XHTTP     + TLS (${via})"
+        say "    [0] Назад" "    [0] Back"
         while true; do
             askl t "  Выбор" "  Choice" "1"
+            [[ "$t" == 0 ]] && return 1
             [[ "$t" =~ ^[123]$ ]] && break
             msg_wrn "Введите 1, 2 или 3." "Enter 1, 2 or 3."
         done
         V_SEC=nginx
         case "$t" in 1) V_NET=ws ;; 2) V_NET=grpc ;; 3) V_NET=xhttp ;; esac
     else
-        say "    1) TCP       + Reality"
-        say "    2) gRPC      + Reality"
-        say "    3) XHTTP     + Reality"
-        say "    4) TCP       + TLS (${own})"
-        say "    5) WebSocket + TLS (${via})"
-        say "    6) gRPC      + TLS (${via})"
-        say "    7) XHTTP     + TLS (${via})"
+        say "    [1] TCP       + REALITY"
+        say "    [2] gRPC      + REALITY"
+        say "    [3] XHTTP     + REALITY"
+        say "    [4] TCP       + TLS (${own})"
+        say "    [5] WebSocket + TLS (${via})"
+        say "    [6] gRPC      + TLS (${via})"
+        say "    [7] XHTTP     + TLS (${via})"
+        say "    [0] Назад" "    [0] Back"
         while true; do
             askl t "  Выбор" "  Choice" "1"
+            [[ "$t" == 0 ]] && return 1
             [[ "$t" =~ ^[1-7]$ ]] && break
             msg_wrn "Введите число 1-7." "Enter a number 1-7."
         done
@@ -618,7 +777,7 @@ find_xray() {
     [[ -x "$XRAY_BIN" ]] || die "Не найден бинарник xray в $XUI_DIR/bin" "xray binary not found in $XUI_DIR/bin"
 }
 
-# gen_reality SNI → JSON realitySettings с новыми ключами x25519 и shortIds
+# gen_reality SNI [fingerprint] → JSON realitySettings с новыми ключами x25519 и shortIds
 gen_reality() {
     local keys priv pub sids
     # Формат вывода `xray x25519` менялся ("Private key:/Public key:" → "PrivateKey:/Password:")
@@ -630,29 +789,34 @@ gen_reality() {
         "$(openssl rand -hex 8)" "$(openssl rand -hex 8)" "$(openssl rand -hex 4)" "$(openssl rand -hex 2)")
 
     # Reality "ворует" TLS у собственного nginx (127.0.0.1:9443) с настоящим сертификатом домена
-    jq -cn --arg sni "$1" --arg priv "$priv" --arg pub "$pub" --arg fp "$FINGERPRINT" \
+    jq -cn --arg sni "$1" --arg priv "$priv" --arg pub "$pub" --arg fp "${2:-$FINGERPRINT}" \
         --arg target "127.0.0.1:${TARGET_PORT}" --argjson sids "$sids" '{
             show:false, xver:0, target:$target, serverNames:[$sni], privateKey:$priv,
             minClient:"", maxClient:"", maxTimediff:0, shortIds:$sids,
             settings:{publicKey:$pub, fingerprint:$fp, serverName:"", spiderX:"/"}}'
 }
 
-# build_stream NET SEC SNI [старый realitySettings] → STREAM_JSON
+# build_stream NET SEC SNI [старый realitySettings] [fingerprint] [XHTTP mode] → STREAM_JSON
 build_stream() {
     local net="$1" sec="$2" sni="$3" r="${4:-}" pp=false secname=none tls=null path
+    local fp="${5:-}" mode="${6:-}"
+    [[ -z "$fp" ]] || valid_fingerprint "$fp" "$sec" || return 1
+    [[ -z "$mode" ]] || valid_xhttp_mode "$mode" "$net" "$sec" || return 1
     path=$(gen_random_string 12)
     if [[ $sec == reality ]]; then
         if [[ -n "$r" ]]; then
             # Сохраняем прежние ключи, чтобы у клиентов менялся только транспорт
-            r=$(jq -c --arg sni "$sni" --arg fp "$FINGERPRINT" '.settings.fingerprint=$fp' <<<"$r")
+            if [[ -n "$fp" ]]; then
+                r=$(jq -ce --arg fp "$fp" '.settings.fingerprint=$fp' <<<"$r") || return 1
+            fi
         else
-            r=$(gen_reality "$sni")
+            r=$(gen_reality "$sni" "$fp") || return 1
         fi
         pp=true; secname=reality      # nginx stream шлёт PROXY protocol → inbound обязан его принимать
     elif [[ $sec == tls ]]; then
         # Xray сам снимает TLS сертификатом Let's Encrypt своего домена (файлы он перечитывает сам)
         r=null; pp=true; secname=tls
-        tls=$(jq -cn --arg sni "$sni" --arg fp "$FINGERPRINT" '{
+        tls=$(jq -cn --arg sni "$sni" --arg fp "${fp:-$FINGERPRINT}" '{
             serverName:$sni, minVersion:"1.2", maxVersion:"1.3", cipherSuites:"",
             rejectUnknownSni:false, disableSystemRoot:false, enableSessionResumption:false,
             certificates:[{certificateFile:("/etc/letsencrypt/live/"+$sni+"/fullchain.pem"),
@@ -665,13 +829,13 @@ build_stream() {
     fi
 
     STREAM_JSON=$(jq -cn --arg net "$net" --arg sec "$secname" --argjson r "$r" --argjson tls "$tls" \
-        --argjson pp "$pp" --arg path "$path" --arg host "$MAIN_DOMAIN" '
+        --argjson pp "$pp" --arg path "$path" --arg mode "${mode:-auto}" --arg host "$MAIN_DOMAIN" '
         {network:$net, security:$sec}
         + (if $sec == "reality" then {realitySettings:$r} elif $sec == "tls" then {tlsSettings:$tls} else {} end)
         + (if   $net == "tcp"  then {tcpSettings:{acceptProxyProtocol:$pp, header:{type:"none"}}}
            elif $net == "ws"   then {wsSettings:{acceptProxyProtocol:false, path:("/"+$path), host:$host, headers:{}}}
            elif $net == "grpc" then {grpcSettings:{serviceName:$path, authority:(if $sec=="reality" then "" else $host end), multiMode:false}}
-           elif $net == "xhttp" then {xhttpSettings:{path:("/"+$path), host:(if $sec=="reality" then "" else $host end), mode:"auto"}} else error("Unsupported network") end)
+           elif $net == "xhttp" then {xhttpSettings:{path:("/"+$path), host:(if $sec=="reality" then "" else $host end), mode:$mode}} else error("Unsupported network") end)
         + (if $pp and $net != "tcp" then {sockopt:{acceptProxyProtocol:true}} else {} end)')
     jq -e . <<<"$STREAM_JSON" >/dev/null || die "Сформирован некорректный JSON stream_settings" "Generated stream_settings JSON is invalid"
 }
@@ -748,7 +912,7 @@ set_fallback_rows() {
                ($1, 0, '', '',   '', '127.0.0.1:${FB_H1_PORT}', 0, 1);"
 }
 
-# db_add_inbound REMARK PORT PROTO NET SEC SNI
+# db_add_inbound REMARK PORT PROTO NET SEC SNI [fingerprint] [XHTTP mode]
 validate_route_paths() {
     local rows="$1" kind port path old
     local reserved=("$PANEL_PATH/" "$SUB_PATH/" "$JSON_PATH/") seen=()
@@ -782,7 +946,7 @@ db_add_inbound() {
     local remark="$1" port="$2" proto="$3" net="$4" sec="$5" sni="$6"
     local settings sniffing tag id
     settings=$(settings_with_fallbacks "$(build_settings "$proto")" "$sec" "")
-    build_stream "$net" "$sec" "$sni"
+    build_stream "$net" "$sec" "$sni" "" "${7:-}" "${8:-}" || return 1
     add_external_proxy "$sec" "$sni"
     sniffing='{"enabled":true,"destOverride":["http","tls","quic"],"metadataOnly":false,"routeOnly":false}'
     # Метка в том же виде, что ставит сама панель при создании подключения: in-<порт>-tcp.
@@ -807,17 +971,17 @@ db_add_inbound() {
 }
 
 # ─── Интерактивный сбор параметров одного подключения ────────────────────────
-P_REMARK=(); P_PORT=(); P_PROTO=(); P_NET=(); P_SEC=(); P_SNI=()
+P_REMARK=(); P_PORT=(); P_PROTO=(); P_NET=(); P_SEC=(); P_SNI=(); P_FP=(); P_XHTTP_MODE=()
 
 collect_one_inbound() {
     local country remark port sni=""
+    choose_variant || return 1
     askl country "  Страна (название или ISO-код: Финляндия, Germany, NL ...)" \
                  "  Country (name or ISO code: Finland, Germany, NL ...)"
     [[ -z "$country" ]] && country="XX"
     remark=$(make_remark "$country")
 
     ask_port port "$(L "  Локальный порт подключения, напр. 440, 444, 445" "  Local port of the connection, e.g. 440, 444, 445")"
-    choose_variant
     if needs_sni "$V_SEC"; then
         say "  Nginx различает такие подключения на 443 только по SNI — нужен отдельный (под)домен." \
             "  Nginx tells such connections apart on 443 only by SNI — a separate (sub)domain is required."
@@ -826,14 +990,15 @@ collect_one_inbound() {
 
     P_REMARK+=("$remark"); P_PORT+=("$port"); P_PROTO+=("$V_PROTO")
     P_NET+=("$V_NET"); P_SEC+=("$V_SEC"); P_SNI+=("$sni")
+    P_FP+=("$V_FP"); P_XHTTP_MODE+=("$V_XHTTP_MODE")
     msg_ok "Принято: ${remark} | 127.0.0.1:${port} | ${V_PROTO} ${V_NET} ${V_SEC}${sni:+ | SNI ${sni}}" \
            "Accepted: ${remark} | 127.0.0.1:${port} | ${V_PROTO} ${V_NET} ${V_SEC}${sni:+ | SNI ${sni}}"
 }
 
 collect_inbounds_loop() {
-    P_REMARK=(); P_PORT=(); P_PROTO=(); P_NET=(); P_SEC=(); P_SNI=()
+    P_REMARK=(); P_PORT=(); P_PROTO=(); P_NET=(); P_SEC=(); P_SNI=(); P_FP=(); P_XHTTP_MODE=()
     while confirml "Хотите добавить ноду/подключение?" "Add a node/connection?" y; do
-        collect_one_inbound
+        collect_one_inbound || break
     done
 }
 
@@ -1039,8 +1204,10 @@ ask_port80_mode() {
         "    1) Keep it open: it only redirects to HTTPS, like an ordinary website"
     say "    2) Держать закрытым: открывать лишь на минуту при выпуске и продлении сертификатов" \
         "    2) Keep it closed: open it only for a minute when certificates are issued or renewed"
+    [[ ${1:-} == back ]] && say "    [0] Назад" "    [0] Back"
     while true; do
         askl c "  Выбор" "  Choice" "$([[ $PORT80_MODE == closed ]] && echo 2 || echo 1)"
+        [[ "$c" == 0 && ${1:-} == back ]] && return 1
         [[ "$c" =~ ^[12]$ ]] && break
         msg_wrn "Введите 1 или 2." "Enter 1 or 2."
     done
@@ -1058,7 +1225,7 @@ action_port80() {
     else
         say "  Сейчас: ${ESC}[1;32mоткрыт${ESC}[0m, переадресует на HTTPS" "  Now: ${ESC}[1;32mopen${ESC}[0m, redirects to HTTPS"
     fi
-    ask_port80_mode
+    ask_port80_mode back || return 2
     [[ "$PORT80_MODE" == "$before" ]] && { msg_inf "Режим не изменился." "The mode was not changed."; return; }
 
     local failed=n
@@ -1330,7 +1497,8 @@ nginx_socket_migrate() (
     }
     trap 'rc=$?; if (( rc == 0 )) || restore; then rm -rf -- "$snapshot"; else msg_wrn "Откат не завершён: $snapshot" "Rollback incomplete: $snapshot"; fi; exit "$rc"' EXIT
     trap 'exit 130' INT
-    trap 'exit 143' TERM HUP
+    trap 'exit 129' HUP
+    trap 'exit 143' TERM
 
     nginx_runtime || return 1
     if [[ $web == y ]]; then
@@ -2086,7 +2254,7 @@ action_site_custom() {
             say "  Сохранить: Ctrl+O, затем Enter. Выйти: Ctrl+X. Выйти без сохранения — страница останется прежней." \
                 "  Save: Ctrl+O, then Enter. Exit: Ctrl+X. Exit without saving — the page stays as it was."
             read -rp "$(L "  Нажмите Enter, чтобы открыть редактор..." "  Press Enter to open the editor...")" _ || { rm -f "$tmp"; return; }
-            if command -v nano >/dev/null 2>&1; then nano "$tmp"; else "${EDITOR:-vi}" "$tmp"; fi ;;
+            if command -v nano >/dev/null 2>&1; then nano "$tmp" 9>&-; else "${EDITOR:-vi}" "$tmp" 9>&-; fi ;;
         3)  askl src "Путь к HTML-файлу" "Path to the HTML file"
             if [[ ! -f "$src" ]]; then
                 rm -f "$tmp"; msg_wrn "Файл не найден: ${src}" "File not found: ${src}"; return
@@ -2407,16 +2575,17 @@ action_geoip() {
         echo
         say "  [1] Включить GeoIP-защиту" "  [1] Enable GeoIP protection"
         say "  [2] Стандартный — без фильтра по IP" "  [2] Standard — no IP filter"
-        say "  [6] Только белый список" "  [6] Whitelist only"
-        say "  [7] Только локальный доступ через SSH" "  [7] Local only via SSH"
-        say "  [3] Добавить IP в whitelist" "  [3] Add an IP to the whitelist"
-        say "  [4] Удалить IP из whitelist" "  [4] Remove an IP from the whitelist"
-        say "  [5] Обновить базу GeoIP" "  [5] Update the GeoIP database"
+        say "  [3] Только белый список" "  [3] Whitelist only"
+        say "  [4] Только локальный доступ через SSH" "  [4] Local only via SSH"
+        say "  [5] Добавить IP в whitelist" "  [5] Add an IP to the whitelist"
+        say "  [6] Удалить IP из whitelist" "  [6] Remove an IP from the whitelist"
+        say "  [7] Обновить базу GeoIP" "  [7] Update the GeoIP database"
         say "  [0] Назад" "  [0] Back"
         read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || input_closed
-        if [[ $INSTALLED == n && "$c" =~ ^[12567]$ ]]; then
+        c="${c//[[:space:]]/}"
+        if [[ $INSTALLED == n && "$c" =~ ^[12347]$ ]]; then
             msg_wrn "GeoIP защищает панель и дашборд — сначала установите 3x-ui (пункт [1] главного меню)." "GeoIP protects the panel and dashboard — install 3x-ui first (item [1] of the main menu)."
-            msg_inf "Whitelist можно заполнить уже сейчас (пункты [3] и [4]): он применится при включении." "The whitelist can be filled right now (items [3] and [4]): it is applied when GeoIP is enabled."
+            msg_inf "Whitelist можно заполнить уже сейчас (пункты [5] и [6])." "You can edit the whitelist now (items [5] and [6])."
             continue
         fi
         case "$c" in
@@ -2425,15 +2594,16 @@ action_geoip() {
                 whitelist_ask
                 if geoip_enable; then apply_nginx && save_state && logger -t xpro_security -- admin_mode=geo; fi ;;
             2)  admin_mode standard ;;
-            6)  admin_mode whitelist ;;
-            7)  say "SSH: используйте /run/xpro-nginx/ssh/admin.sock (см. docs/SERVER_TEST.md)" "SSH target: /run/xpro-nginx/ssh/admin.sock (see docs/SERVER_TEST.md)"
+            3)  admin_mode whitelist ;;
+            4)  say "SSH: используйте /run/xpro-nginx/ssh/admin.sock (см. SERVER_TEST.md)" "SSH target: /run/xpro-nginx/ssh/admin.sock (see SERVER_TEST.md)"
                 admin_mode local ;;
-            3)  askl ip "IP или подсеть" "IP or subnet"
+            5)  askl ip "IP или подсеть" "IP or subnet"
                 [[ -n "$ip" ]] && whitelist_add "$ip" ;;
-            4)  askl ip "IP или подсеть для удаления" "IP or subnet to remove"
+            6)  askl ip "IP или подсеть для удаления" "IP or subnet to remove"
                 [[ -z "$ip" ]] || change_whitelist del "$ip" || msg_wrn "Whitelist не изменён." "Whitelist unchanged." ;;
-            5)  geoip_download_db || msg_wrn "Не удалось скачать базу." "Failed to download the database." ;;
+            7)  geoip_download_db || msg_wrn "Не удалось скачать базу." "Failed to download the database." ;;
             0)  return ;;
+            "") ;;
             *)  msg_wrn "Нет такого пункта." "No such item." ;;
         esac
     done
@@ -3952,13 +4122,15 @@ begin_change() {
             "Temporary configuration snapshot for rollback: $change_dir (not a VPS image)."
     trap 'finish_change $?' EXIT
     trap 'exit 130' INT
-    trap 'exit 143' TERM HUP
+    trap 'exit 129' HUP
+    trap 'exit 143' TERM
 }
 
 finish_change() {
     local rc="$1" path
-    trap - EXIT INT TERM HUP
+    trap - EXIT
     if (( rc != 0 )); then
+        trap '' INT TERM HUP
         trap 'msg_wrn "Откат не завершён. Сохранены файлы: $change_dir ${release_stage:-}" "Rollback incomplete. Files retained: $change_dir ${release_stage:-}"' EXIT
         msg_wrn "Восстановление из $change_dir" "Restoring from $change_dir"
         if systemctl is-active --quiet x-ui; then systemctl stop x-ui || exit 1; fi
@@ -4158,8 +4330,7 @@ healthcheck() {
         if [[ "$ADMIN_MODE" == whitelist ]]; then
             msg_inf "Whitelist: проверьте панель с доверенного адреса." "Whitelist: verify panel from a trusted address."
         elif wait_http "https://${MAIN_DOMAIN}/${PANEL_PATH}/" 20 "$ok_re" "${admin_front[@]}"; then
-            hc_ok "Панель открывается через Nginx: https://${MAIN_DOMAIN}/${PANEL_PATH}/" \
-                  "The panel opens through Nginx: https://${MAIN_DOMAIN}/${PANEL_PATH}/"
+            hc_ok "Панель открывается через Nginx" "The panel opens through Nginx"
         else
             bad=1
             hc_fail "Панель работает, но через Nginx не открывается (код ${HC_CODE})" \
@@ -4176,8 +4347,8 @@ healthcheck() {
         bad=1
         hc_fail "Панель 3x-ui не отвечает на 127.0.0.1:${PANEL_PORT} (код ${HC_CODE})" \
                 "The 3x-ui panel does not respond on 127.0.0.1:${PANEL_PORT} (code ${HC_CODE})"
-        say "      Причина — в журнале панели:" "      The reason is in the panel log:"
-        journalctl -u x-ui -n 8 --no-pager 2>/dev/null | sed 's/^/      /'
+        say "      Проверьте журнал панели локально: sudo journalctl -u x-ui -n 8 --no-pager" \
+            "      Inspect the panel journal locally: sudo journalctl -u x-ui -n 8 --no-pager"
     fi
 
     # 2. Дашборд Fail2ban
@@ -4185,8 +4356,7 @@ healthcheck() {
         if [[ "$ADMIN_MODE" == whitelist ]]; then
             msg_inf "Whitelist: проверьте дашборд с доверенного IP." "Whitelist: verify dashboard from a trusted IP."
         elif wait_http "https://${MAIN_DOMAIN}/${F2B_PATH}/" 20 '^200$' "${admin_front[@]}"; then
-            hc_ok "Дашборд Fail2ban открывается: https://${MAIN_DOMAIN}/${F2B_PATH}/" \
-                  "The Fail2ban dashboard opens: https://${MAIN_DOMAIN}/${F2B_PATH}/"
+            hc_ok "Дашборд Fail2ban открывается через Nginx" "The Fail2ban dashboard opens through Nginx"
         else
             bad=1
             hc_fail "Дашборд Fail2ban не открывается (код ${HC_CODE})" "The Fail2ban dashboard does not open (code ${HC_CODE})"
@@ -4337,7 +4507,8 @@ action_install() (
     find_xray
 
     for i in "${!P_PORT[@]}"; do
-        db_add_inbound "${P_REMARK[$i]}" "${P_PORT[$i]}" "${P_PROTO[$i]}" "${P_NET[$i]}" "${P_SEC[$i]}" "${P_SNI[$i]}"
+        db_add_inbound "${P_REMARK[$i]}" "${P_PORT[$i]}" "${P_PROTO[$i]}" "${P_NET[$i]}" \
+            "${P_SEC[$i]}" "${P_SNI[$i]}" "${P_FP[$i]}" "${P_XHTTP_MODE[$i]}" || return 1
     done
 
     setup_nginx_base || return 1
@@ -4378,8 +4549,8 @@ action_add() (
     find_xray
 
     say "Текущие подключения:" "Current connections:"; list_inbounds; echo
-    P_REMARK=(); P_PORT=(); P_PROTO=(); P_NET=(); P_SEC=(); P_SNI=()
-    collect_one_inbound
+    P_REMARK=(); P_PORT=(); P_PROTO=(); P_NET=(); P_SEC=(); P_SNI=(); P_FP=(); P_XHTTP_MODE=()
+    collect_one_inbound || return 0
 
     local sni="${P_SNI[0]}"
     begin_change inbound || return 1
@@ -4392,7 +4563,8 @@ action_add() (
     fi
     systemctl stop x-ui || return 1
     backup_db "$change_dir/db" || return 1
-    db_add_inbound "${P_REMARK[0]}" "${P_PORT[0]}" "${P_PROTO[0]}" "${P_NET[0]}" "${P_SEC[0]}" "$sni"
+    db_add_inbound "${P_REMARK[0]}" "${P_PORT[0]}" "${P_PROTO[0]}" "${P_NET[0]}" "${P_SEC[0]}" "$sni" \
+        "${P_FP[0]}" "${P_XHTTP_MODE[0]}" || return 1
     apply_nginx
     restart_xui
     msg_ok "Готово. Добавьте клиентов в панели: https://${MAIN_DOMAIN}/${PANEL_PATH}/" "Done. Add clients in the panel: https://${MAIN_DOMAIN}/${PANEL_PATH}/"
@@ -4632,7 +4804,7 @@ action_modify() (
     old_sni=$(jq -r '.realitySettings.serverNames[0] // .tlsSettings.serverName // empty' <<<"$old_stream" 2>/dev/null)
     old_reality=$(jq -c '.realitySettings // empty' <<<"$old_stream" 2>/dev/null)
 
-    choose_variant
+    choose_variant "$old_stream" || return 0
 
     # Смена протокола делает прежних клиентов недействительными (UUID ≠ пароль Trojan/SS)
     if [[ "$V_PROTO" != "$old_proto" ]]; then
@@ -4642,10 +4814,8 @@ action_modify() (
     else
         settings=$(jq -r '.settings' <<<"$row")
     fi
-    # Fallback на сайт-заглушку: добавляется для TCP+TLS и убирается при уходе с него
     local old_sec
     old_sec=$(jq -r '.security // "none"' <<<"$old_stream" 2>/dev/null)
-    settings=$(settings_with_fallbacks "$settings" "$V_SEC" "$old_sec")
 
     begin_change inbound || return 1
     if needs_sni "$V_SEC"; then
@@ -4664,15 +4834,23 @@ action_modify() (
         old_reality=""
     fi
 
-    local keep_xhttp=n
-    if [[ "$V_NET" == xhttp ]] && jq -e --arg sec "$V_SEC" '
-        .network == "xhttp" and (.security == (if $sec == "nginx" then "none" else $sec end))
+    local keep_stream=n
+    if jq -e --arg net "$V_NET" --arg sec "$V_SEC" '
+        (if .network=="raw" then "tcp" else .network end) == $net
+        and ((.security // "none") == (if $sec == "nginx" then "none" else $sec end))
         ' <<<"$old_stream" >/dev/null; then
-        # Rebuilding this stream would drop custom XHTTP options and host overrides.
-        keep_xhttp=y
+        # Preserve panel-specific transport settings and host overrides on in-place edits.
+        keep_stream=y
         STREAM_JSON="$old_stream"
+        if [[ -n "$V_FP" ]]; then
+            STREAM_JSON=$(jq -ce --arg sec "$V_SEC" --arg fp "$V_FP" \
+                '.[$sec + "Settings"].settings.fingerprint=$fp' <<<"$old_stream") || return 1
+        fi
+        if [[ -n "$V_XHTTP_MODE" ]]; then
+            STREAM_JSON=$(jq -ce --arg mode "$V_XHTTP_MODE" '.xhttpSettings.mode=$mode' <<<"$STREAM_JSON") || return 1
+        fi
     else
-        build_stream "$V_NET" "$V_SEC" "$sni" "$old_reality"
+        build_stream "$V_NET" "$V_SEC" "$sni" "$old_reality" "$V_FP" "$V_XHTTP_MODE" || return 1
         STREAM_JSON=$(jq -ce --argjson old "$old_stream" '
             if .network != $old.network then .
             elif .network == "ws" then .wsSettings.path = $old.wsSettings.path
@@ -4686,10 +4864,14 @@ action_modify() (
     backup_db "$change_dir/db" || return 1
     local hosts fallbacks traffic=""
     hosts=""
-    if [[ "$keep_xhttp" != y ]]; then
+    if [[ "$keep_stream" != y ]]; then
         hosts=$(set_host "$id" "$V_SEC" "$sni" "$V_NET") || return 1
     fi
-    fallbacks=$(set_fallback_rows "$id" "$V_SEC" "$old_sec") || return 1
+    fallbacks=""
+    if [[ "$keep_stream" != y || "$V_PROTO" != "$old_proto" ]]; then
+        settings=$(settings_with_fallbacks "$settings" "$V_SEC" "$old_sec") || return 1
+        fallbacks=$(set_fallback_rows "$id" "$V_SEC" "$old_sec") || return 1
+    fi
     [[ "$V_PROTO" == "$old_proto" ]] || traffic="DELETE FROM client_traffics WHERE inbound_id=$id;"
     db_tx "UPDATE inbounds SET protocol='$V_PROTO', settings='$(sq "$settings")',
         stream_settings='$(sq "$STREAM_JSON")' WHERE id=$id; $traffic $hosts $fallbacks" || return 1
@@ -4922,7 +5104,7 @@ user_add() {
     done
 
     section "Подключения" "Connections"
-    list_inbounds
+    list_inbounds ids
     all_ids=$(all_inbounds_json | jq -r '[.[].id] | join(",")')
     [[ -n "$all_ids" ]] || { msg_wrn "Сначала создайте хотя бы одно подключение." "Create at least one connection first."; return; }
     while true; do
@@ -5150,12 +5332,13 @@ dot_disable() {
 dot_enable() {
     local c dns name
     say "  Чей DNS использовать:" "  Which DNS to use:"
-    say "    1) Cloudflare (1.1.1.1)"
-    say "    2) Quad9 (9.9.9.9)"
-    say "    3) Google (8.8.8.8)"
+    say "    [1] Cloudflare (1.1.1.1)"
+    say "    [2] Quad9 (9.9.9.9)"
+    say "    [3] Google (8.8.8.8)"
+    say "    [0] Назад" "    [0] Back"
     while true; do
         askl c "  Выбор (Enter — отмена)" "  Choice (Enter — cancel)"
-        [[ -z "$c" ]] && return 1
+        [[ -z "$c" || "$c" == 0 ]] && return 2
         [[ "$c" =~ ^[123]$ ]] && break
         msg_wrn "Введите 1, 2 или 3." "Enter 1, 2 or 3."
     done
@@ -5210,7 +5393,20 @@ EOF
 }
 
 action_dot() {
-    local c
+    local rc
+    while true; do
+        rc=0
+        dot_menu || rc=$?
+        case "$rc" in
+            2) continue ;;
+            0) return 0 ;;
+            *) pause; return ;;
+        esac
+    done
+}
+
+dot_menu() {
+    local c rc=0
     section "Шифрованный DNS (DNS over TLS)" "Encrypted DNS (DNS over TLS)"
     if dot_enabled; then
         say "  Сейчас: ${ESC}[1;32mвключён${ESC}[0m ($(sed -n 's/^DNS=//p' "$DOT_CONF"))" \
@@ -5227,14 +5423,19 @@ action_dot() {
     say "  [0] Назад" "  [0] Back"
     read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || return
     case "${c//[[:space:]]/}" in
-        1) dot_enable ;;
+        1) dot_enable || rc=$?
+           [[ "$rc" == 2 ]] && return 2 ;;
         2) if dot_enabled || [[ -f "$DOT_CONF" ]]; then
                dot_disable
                msg_ok "Шифрованный DNS выключен, прежние настройки DNS возвращены." "Encrypted DNS is off, the previous DNS settings are restored."
            else
                msg_inf "Он и так выключен." "It is already off."
            fi ;;
+        0) return 0 ;;
+        "") return 2 ;;
+        *) msg_wrn "Выберите номер из списка." "Choose a number from the list."; return 2 ;;
     esac
+    return 1
 }
 
 # Смена логина и пароля веб-панели 3x-ui штатной командой панели:
@@ -5288,30 +5489,35 @@ action_panel_auth() {
 }
 
 action_settings() {
-    local c
+    local c unavailable=""
     [[ $INSTALLED == y ]] && { load_state 2>/dev/null; }
+    if [[ $INSTALLED == n ]]; then
+        unavailable=$(L " (после установки)" " (after installation)")
+    fi
     while true; do
         section "Настройки сервера" "Server settings"
-        if [[ $INSTALLED == y ]]; then
-            say "  ── Подключения ──" "  ── Connections ──"
-            say "  [1] Добавить подключение (inbound)" "  [1] Add a connection (inbound)"
-            say "  [2] Изменить подключение (протокол / транспорт)" "  [2] Change a connection (protocol / transport)"
-            say "  [3] Удалить подключение" "  [3] Delete a connection"
-            say "  [4] Домены и сертификаты (проверить, удалить ненужные)" "  [4] Domains and certificates (check, remove unused)"
-            say "  ── Сервер ──" "  ── Server ──"
-            say "  [5] Сменить сайт-заглушку (по доменам)" "  [5] Change the decoy site (per domain)"
-            say "  [6] Установить свой HTML для заглушки" "  [6] Install your own HTML for the decoy site"
-            say "  [7] Сменить секретные пути (панель, дашборд, подписка)" "  [7] Change secret paths (panel, dashboard, subscription)"
-            say "  [8] Сменить логин и пароль от панели 3x-ui" "  [8] Change the 3x-ui panel login and password"
-            say "  ── Защита ──" "  ── Protection ──"
-            say "  [9] Порт 80: держать открытым или закрытым" "  [9] Port 80: keep it open or closed"
-        fi
+        say "  ── Подключения${unavailable} ──" "  ── Connections${unavailable} ──"
+        say "  [1] Добавить подключение (inbound)" "  [1] Add a connection (inbound)"
+        say "  [2] Изменить подключение (протокол / транспорт)" "  [2] Change a connection (protocol / transport)"
+        say "  [3] Удалить подключение" "  [3] Delete a connection"
+        say "  [4] Домены и сертификаты (проверить, удалить ненужные)" "  [4] Domains and certificates (check, remove unused)"
+        say "  ── Сервер${unavailable} ──" "  ── Server${unavailable} ──"
+        say "  [5] Сменить сайт-заглушку (по доменам)" "  [5] Change the decoy site (per domain)"
+        say "  [6] Установить свой HTML для заглушки" "  [6] Install your own HTML for the decoy site"
+        say "  [7] Сменить секретные пути (панель, дашборд, подписка)" "  [7] Change secret paths (panel, dashboard, subscription)"
+        say "  [8] Сменить логин и пароль от панели 3x-ui" "  [8] Change the 3x-ui panel login and password"
+        say "  ── Защита ──" "  ── Protection ──"
+        say "  [9] Порт 80: держать открытым или закрытым${unavailable}" "  [9] Port 80: keep it open or closed${unavailable}"
         say "  [10] Fail2ban и дашборд" "  [10] Fail2ban and the dashboard"
         say "  [11] GeoIP и whitelist" "  [11] GeoIP and whitelist"
         say "  [12] Шифрованный DNS (DNS over TLS)" "  [12] Encrypted DNS (DNS over TLS)"
         say "  [13] Язык / Language"
         say "  ── Опасная зона ──" "  ── Danger zone ──"
-        [[ $INSTALLED == y ]] && say "  ${ESC}[1;31m[14]${ESC}[0m Переустановить 3x-ui с нуля (база будет удалена)" "  ${ESC}[1;31m[14]${ESC}[0m Reinstall 3x-ui from scratch (the database will be deleted)"
+        if [[ $INSTALLED == y ]]; then
+            say "  ${ESC}[1;31m[14]${ESC}[0m Переустановить 3x-ui с нуля (база будет удалена)" "  ${ESC}[1;31m[14]${ESC}[0m Reinstall 3x-ui from scratch (the database will be deleted)"
+        else
+            say "  ${ESC}[2m[14] Переустановить 3x-ui${unavailable}${ESC}[0m" "  ${ESC}[2m[14] Reinstall 3x-ui${unavailable}${ESC}[0m"
+        fi
         say "  ${ESC}[1;31m[15]${ESC}[0m Полное удаление всего" "  ${ESC}[1;31m[15]${ESC}[0m Full removal of everything"
         say "  [0] Назад" "  [0] Back"
         read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || return
@@ -5329,11 +5535,11 @@ action_settings() {
             6)  action_site_custom; pause ;;
             7)  action_paths ;;
             8)  action_panel_auth; pause ;;
-            9)  action_port80; pause ;;
+            9)  if action_port80 || [[ $? != 2 ]]; then pause; fi ;;
             10) action_f2b ;;
             11) action_geoip ;;
-            12) action_dot; pause ;;
-            13) choose_lang ;;
+            12) action_dot ;;
+            13) choose_lang back ;;
             14) action_install; pause; return ;;
             15) action_uninstall; pause; return ;;
             0)  return ;;
@@ -5359,11 +5565,13 @@ svc_line() {      # ИМЯ_СЛУЖБЫ ПОДПИСЬ
 
 xray_diagnostics() {
     local mode="$1" export_report=n
+    local -a runner=(python3)
+    if [[ $mode == record ]]; then runner=(exec python3); fi
     if [[ $mode == snapshot ]] && confirml "Сохранить обезличенный JSON в /root?" "Save anonymized JSON in /root?" n; then
         export_report=y
     fi
-    python3 - "$export_report" "$mode" "$XLANG" <<'XRAY_DIAG'
-import collections, json, math, os, re, subprocess, sys, tempfile, time
+    "${runner[@]}" - "$export_report" "$mode" "$XLANG" 9>&- <<'XRAY_DIAG'
+import collections, json, math, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 PROC = Path('/proc')
@@ -5449,6 +5657,15 @@ def snapshot(light=False):
     report = dict(timestamp=int(time.time()), system_kB=fields(PROC/'meminfo','MemTotal MemFree MemAvailable Cached SReclaimable SwapTotal SwapFree'),
                   config=config(), processes=[])
     uptime = float((PROC/'uptime').read_text().split()[0])
+    if light:
+        # Numeric counters and file metadata only. Avoid storing boot IDs or config contents.
+        report['boot_time'] = counter(PROC/'stat', 'btime')
+        report['oom_kills'] = counter(PROC/'vmstat', 'oom_kill')
+        try:
+            config_stat = (BASE/'config.json').stat()
+            report['config_generation'] = config_stat.st_mtime_ns
+        except OSError:
+            report['config_generation'] = None
     for proc in PROC.glob('[0-9]*'):
         try:
             name = (proc/'comm').read_text().strip()
@@ -5468,6 +5685,13 @@ def snapshot(light=False):
                 fds = None
             record['fd'] = len(fds) if fds is not None else None
             if kind == 'xray':
+                if light:
+                    record['start_ticks'] = start
+                    try:
+                        binary = (proc/'exe').stat()
+                        record['binary_generation'] = binary.st_mtime_ns
+                    except OSError:
+                        record['binary_generation'] = None
                 if fds is not None:
                     record.update(sockets(proc,fds))
                 try:
@@ -5494,6 +5718,17 @@ def snapshot(light=False):
                 next((label for label in groups if label in line.lower()),'other')
                 for line in log.splitlines() if re.search(pattern,line,re.I)][-5:]
     return report
+
+def counter(path, key):
+    try:
+        with path.open() as stream:
+            for line in stream:
+                name, _, value = line.partition(' ')
+                if name == key:
+                    return int(value)
+    except (OSError, ValueError):
+        pass
+    return None
 
 LANG = 'ru'
 HISTORY = '/root/xpro-memory.jsonl'
@@ -5587,23 +5822,110 @@ def render(report):
     print(tr('  Один снимок не доказывает утечку. Сравните PSS, TCP и дескрипторы после простоя.',
              '  A single sample cannot establish a leak. Compare PSS, TCP and descriptors after idle.'))
 
-def view_history(path):
-    entries=collections.deque(maxlen=12)
+def history_series(path):
+    series = []
+    last = None
     with open(path,'rb') as stream:
         for line in stream:
             try:
-                row=json.loads(line)
-                cores=[p for p in row['processes'] if p['service']=='xray']
-                stamp=time.strftime('%Y-%m-%d %H:%M',time.localtime(row['timestamp']))
-                entries.append((stamp,memory(total(cores,'VmRSS')),memory(total(cores,'Pss')),number(total(cores,'fd'))))
-            except (ValueError,KeyError,TypeError,OverflowError,OSError):
+                row = json.loads(line)
+                stamp = row['timestamp']
+                time.localtime(stamp)
+                cores = sorted((p for p in row['processes'] if p['service']=='xray'),key=lambda p:p['pid'])
+                system = row.get('system_kB',{})
+                environment = (row.get('boot_time'),row.get('config_generation'),
+                               system.get('MemTotal'),system.get('SwapTotal'))
+                identity = [(p['pid'],p.get('start_ticks'),p.get('binary_generation')) for p in cores]
+                # Older history has only wall time and uptime. Allow for integer rounding.
+                starts = [stamp-p['uptime_s'] for p in cores if p.get('start_ticks') is None]
+                data = {key:total(cores,key) for key in ('VmRSS','Pss','Anonymous','VmSwap','fd','TCP','UDP')}
+                data.update(timestamp=stamp, boot_time=environment[0], swap_free=system.get('SwapFree'),
+                            oom_kills=row.get('oom_kills'))
+            except (AttributeError, ValueError, KeyError, TypeError, OverflowError, OSError):
+                last = None
                 continue
-    if not entries:
+            signature = (environment,identity)
+            if (not series or last is None or signature != last[0] or stamp < last[1]
+                or stamp-last[1] > 600 or len(starts) != len(last[2])
+                or any(abs(a-b)>2 for a,b in zip(starts,last[2]))):
+                series.append((identity,[]))
+            series[-1][1].append(data)
+            last = (signature,stamp,starts)
+    return series
+
+def history_stamp(seconds):
+    return time.strftime('%Y-%m-%d %H:%M',time.localtime(seconds))
+
+def history_delta(first,last,key,unit='',scale=1,percent=False):
+    before, after = first.get(key), last.get(key)
+    if any(number(n)=='—' for n in (before,after)):
+        return '—'
+    diff = after-before
+    text = f'{diff/scale:+.2f} {unit}' if unit else f'{diff:+d}'
+    if percent and before:
+        text += f' ({diff/before:+.1%})'
+    return text
+
+def history_chart(rows):
+    width = max(1,min(100,shutil.get_terminal_size((80,24)).columns-11))
+    count = min(width,len(rows))
+    points = [rows[i*(len(rows)-1)//max(count-1,1)] for i in range(count)] if count>1 else rows[-1:]
+    keys = ('VmRSS','Pss')
+    values = [row[key] for row in points for key in keys if number(row[key])!='—']
+    if not values:
+        return
+    low, high = min(values), max(values)
+    print(tr('  Общая шкала','  Shared scale'),f'{memory(low)} … {memory(high)}')
+    green = '\033[32m' if sys.stdout.isatty() and os.environ.get('TERM')!='dumb' else ''
+    reset = '\033[0m' if green else ''
+    for label,key in zip(('RSS','PSS'),keys):
+        chart = ''.join('·' if number(row[key])=='—' else
+                        '▁▂▃▄▅▆▇█'[(row[key]-low)*7//max(1,high-low)] for row in points)
+        print(f'  {label} {green}{chart}{reset}')
+
+def view_history(path):
+    series = history_series(path)
+    if not series:
         print(tr('Нет записей.','No samples.'))
         return
+    total_samples = sum(len(rows) for _,rows in series)
+    print(tr('Замеров / серий','Samples / series'),f'{total_samples} / {len(series)}')
+    first_stamp,last_stamp = series[0][1][0]['timestamp'],series[-1][1][-1]['timestamp']
+    print(tr('Весь период','Full observation window'),history_stamp(first_stamp),'→',history_stamp(last_stamp),
+          '·',duration(int(last_stamp-first_stamp)))
+    previous_identity, previous_sample = None, None
+    for identity,rows in series:
+        first,last = rows[0],rows[-1]
+        print()
+        pids = ', '.join(str(item[0]) for item in identity) or '—'
+        print(f"  PID {pids} · {len(rows)} · {duration(int(last['timestamp']-first['timestamp']))}")
+        print(f"  {history_stamp(first['timestamp'])} → {history_stamp(last['timestamp'])}")
+        print(tr('  Минимум / максимум / среднее · изменение','  Minimum / maximum / mean · change'))
+        for label,key in (('RSS','VmRSS'),('PSS','Pss')):
+            values = [row[key] for row in rows if number(row[key])!='—']
+            summary = ' / '.join(map(memory,(min(values),max(values),round(sum(values)/len(values))))) if values else '—'
+            print(f"  {label} {summary} · {history_delta(first,last,key,'MiB',1024,True)}")
+        for label,key in ((tr('Анонимная память','Anonymous memory'),'Anonymous'),
+                          (tr('Swap Xray','Xray swap'),'VmSwap'),(tr('Свободный swap','Free swap'),'swap_free')):
+            print(f"  {label} {history_delta(first,last,key,'MiB',1024)}")
+        for label,key in (('FD','fd'),('TCP','TCP'),('UDP','UDP'),(tr('OOM ядра (система)','Kernel OOM kills (system)'),'oom_kills')):
+            print(f"  {label} {history_delta(first,last,key)}")
+        if previous_sample is not None:
+            if identity != previous_identity:
+                print(tr('  Набор или состояние процессов Xray изменились.',
+                         '  The Xray process set or state changed.'))
+            if first['boot_time'] is not None and first['boot_time'] == previous_sample['boot_time']:
+                jump = history_delta(previous_sample,first,'oom_kills')
+                if jump not in ('—','+0'):
+                    print(tr('  OOM ядра между сериями','  Kernel OOM kills between series'),jump)
+        previous_identity,previous_sample = identity,last
+    history_chart(series[-1][1])
     print(tr('Последние замеры Xray','Recent Xray samples'))
     print(f"{tr('Время','Time'):<16} {'Σ RSS':>14} {'Σ PSS':>14} {'FD':>7}")
-    for stamp,rss,pss,fd in entries:
+    recent = collections.deque((row for _,rows in series for row in rows),maxlen=12)
+    for row in recent:
+        stamp = history_stamp(row['timestamp'])
+        rss,pss,fd = memory(row['VmRSS']),memory(row['Pss']),number(row['fd'])
         print(f'{stamp} {rss:>14} {pss:>14} {fd:>7}')
 
 def history_progress(count, started, next_sample, live):
@@ -5727,7 +6049,7 @@ action_status() {
     svc_line xpro-dashboard "Dashboard"
 
     section "Версии" "Versions"
-    echo "  xpro:   ${XPRO_VERSION}"
+    echo "  xpro:   ${XPRO_DISPLAY_VERSION}"
     [[ -x "$XUI_DIR/x-ui" ]] && echo "  3x-ui:  $("$XUI_DIR/x-ui" -v 2>/dev/null | head -1)"
     command -v nginx >/dev/null 2>&1 && echo "  nginx:  $(nginx -v 2>&1 | sed 's/^nginx version: //')"
 
@@ -5758,7 +6080,7 @@ action_status() {
 status_menu_heading() {
     clear 2>/dev/null || true
     box_border "╔" "╗"
-    box_line "xpro v${XPRO_VERSION} — Secure VPN Deploy" "1;37"
+    box_line "xpro v${XPRO_DISPLAY_VERSION} — Secure VPN Deploy" "1;37"
     box_border "╚" "╝"
     section "$@"
 }
@@ -5782,7 +6104,7 @@ action_xray_menu() {
             2)
                 say "  Каждые 5 минут · до 24 ч · до 4 МиБ. Ctrl+C останавливает запись." \
                     "  Every 5 minutes · up to 24h · up to 4 MiB. Press Ctrl+C to stop recording."
-                xray_diagnostics record
+                record_memory_history
                 pause || return 0
                 ;;
             3) xray_diagnostics view; pause || return 0 ;;
@@ -5803,17 +6125,188 @@ action_xray_menu() {
     done
 }
 
+connection_diagnostics() {
+    load_state && [[ -f "$XUIDB" ]] || {
+        msg_wrn "Установка xpro не найдена." "xpro installation not found."
+        return 0
+    }
+    local id port proto rows
+    rows=$(sqlite3 -readonly -bail -cmd '.timeout 4000' -separator $'\t' "$XUIDB" "
+        SELECT id, port, CASE WHEN protocol IN ('vless','trojan','shadowsocks','vmess') THEN protocol ELSE '—' END
+        FROM inbounds WHERE typeof(id)='integer' AND typeof(port)='integer' AND port BETWEEN 1 AND 65535
+        ORDER BY id;" 2>/dev/null) || {
+        msg_wrn "Не удалось прочитать список подключений." "Unable to read the inbound list."
+        return 0
+    }
+    INB_IDS=()
+    while IFS=$'\t' read -r id port proto; do
+        [[ "$id" =~ ^[0-9]+$ && "$port" =~ ^[0-9]{1,5}$ ]] || continue
+        INB_IDS+=("$id")
+        printf '  [%s] %s · TCP %s\n' "${#INB_IDS[@]}" "$proto" "$port"
+    done <<< "$rows"
+    (( ${#INB_IDS[@]} )) || return 0
+    pick_inbound id "Номер подключения (Enter — отмена)" "Connection number (Enter — cancel)" || return 0
+    python3 - "$XUIDB" "$XUI_DIR/bin/config.json" "$MAIN_DOMAIN" "$id" "$XLANG" 9>&- <<'CONNECTION_DIAG'
+import json, re, socket, sqlite3, ssl, subprocess, sys
+from contextlib import closing
+from pathlib import Path
+
+lang = 'en'
+
+def tr(ru, en):
+    return en if lang == 'en' else ru
+
+def check(ru, en, result):
+    status = {True: tr('OK','OK'), False: tr('Сбой','Failed'), None: tr('Недоступно','Unavailable')}
+    print(f"  {tr(ru,en):<45} {status[result]}")
+
+def command(*args, timeout=5):
+    try:
+        return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, errors='replace', timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+def net_name(name):
+    return 'tcp' if name == 'raw' else name
+
+def route(stream, main):
+    net, sec = net_name(stream.get('network','tcp')), stream.get('security','none')
+    if sec == 'reality':
+        names = stream['realitySettings']['serverNames']
+        if not isinstance(names,list) or not names:
+            raise ValueError()
+        return net, sec, tuple(sorted({name.lower() for name in names})), ''
+    if sec == 'tls':
+        return net, sec, (stream['tlsSettings']['serverName'].lower(),), ''
+    if sec != 'none' or net not in ('ws','grpc','xhttp'):
+        raise ValueError()
+    key = 'serviceName' if net == 'grpc' else 'path'
+    path = stream[net+'Settings'][key]
+    return net, sec, (main.lower(),), '/'+path.lstrip('/')
+
+def disk_route(net, sec, names, path, port):
+    try:
+        if sec in ('tls','reality'):
+            nginx = Path('/etc/nginx/stream-enabled/stream.conf').read_text()
+            upstream = rf'^\s*upstream inb_{port} \{{\s*server\s+127\.0\.0\.1:{port};\s*\}}'
+            return bool(re.search(upstream,nginx,re.M)) and all(
+                re.search(rf'^\s*{re.escape(name)}\s+inb_{port};',nginx,re.M) for name in names)
+        nginx = Path('/etc/nginx/sites-available/xpro.conf').read_text()
+        rule = 'proxy_pass http://' if net == 'ws' else 'grpc_pass grpc://'
+        return bool(re.search(rf'^\s*location {re.escape(path)} \{{[^}}]*{rule}127\.0\.0\.1:{port};',
+                              nginx,re.M))
+    except (OSError, ValueError):
+        return None
+
+def tls_probe(net, domain):
+    dns = command('getent','ahostsv4',domain)
+    check('DNS A через резолвер VPS','DNS A through the VPS resolver',
+          dns.returncode == 0 and bool(dns.stdout.strip()) if dns else None)
+    expected = 'http/1.1' if net == 'ws' else 'h2' if net in ('grpc','xhttp') else None
+    ctx = ssl.create_default_context()
+    ctx.set_alpn_protocols([expected] if expected else ['h2','http/1.1'])
+    try:
+        with socket.create_connection(('127.0.0.1',443),timeout=4) as connection:
+            with ctx.wrap_socket(connection,server_hostname=domain) as tls:
+                validity = tls.getpeercert().get('notAfter')
+                alpn = tls.selected_alpn_protocol()
+                check('TLS / имя / цепочка / срок','TLS / hostname / chain / validity',True)
+                print('  '+tr('Срок сертификата','Certificate expiry')+' (UTC) · '+(validity or '—'))
+                if expected:
+                    check('Ожидаемый ALPN','Expected ALPN',alpn == expected)
+                print('  ALPN · '+(alpn if alpn in ('h2','http/1.1') else '—'))
+    except (OSError, ValueError):
+        check('TLS / имя / цепочка / срок','TLS / hostname / chain / validity',False)
+
+def run(database, config, main_domain, inbound_id):
+    try:
+        with closing(sqlite3.connect(Path(database).resolve().as_uri()+'?mode=ro',uri=True,timeout=4)) as db:
+            row = db.execute('SELECT tag,listen,port,protocol,enable,stream_settings FROM inbounds WHERE id=?',
+                             (int(inbound_id),)).fetchone()
+    except (sqlite3.Error, OSError, ValueError):
+        check('Чтение SQLite','SQLite read',False)
+        return
+    check('Подключение в SQLite','Inbound present in SQLite',bool(row))
+    if not row:
+        return
+    tag, bind, port, proto, enabled, stream = row
+    check('Подключение включено','Inbound enabled',bool(enabled))
+    check('Привязка SQLite · IPv4 loopback','SQLite bind · IPv4 loopback',bind == '127.0.0.1')
+    try:
+        net, sec, names, path = route(json.loads(stream),main_domain)
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError()
+        if len(names)>16 or any(len(name)>253 or not re.fullmatch(
+            r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}',name) for name in names):
+            raise ValueError()
+        if path and not re.fullmatch(r'/[A-Za-z0-9/_-]+',path):
+            raise ValueError()
+    except (AttributeError, KeyError, TypeError, ValueError):
+        check('Маршрут в SQLite','Route in SQLite',False)
+        return
+
+    for service, ru, en in (('nginx','Nginx запущен','Nginx active'),('x-ui','3x-ui запущен','3x-ui active')):
+        status = command('systemctl','is-active','--quiet',service)
+        check(ru,en,status.returncode==0 if status else None)
+    listener = command('ss','-Hltnp','sport','=',':'+str(port))
+    check('Xray слушает локальный TCP-порт','Xray listens on the local TCP port',
+          any(f'127.0.0.1:{port}' in line.split() and '"xray' in line for line in listener.stdout.splitlines())
+          if listener and listener.returncode==0 else None)
+    nginx = command('nginx','-t','-q')
+    check('Синтаксис Nginx','Nginx syntax',nginx.returncode==0 if nginx else None)
+    check('Маршрут в файле Nginx','Route in Nginx file',disk_route(net,sec,names,path,port))
+
+    try:
+        data = json.loads(Path(config).read_text())
+        runtime = next((item for item in data['inbounds'] if item.get('tag') == tag),None)
+        match = bool(runtime and runtime.get('listen')==bind and runtime.get('port')==port
+                     and runtime.get('protocol')==proto
+                     and route(runtime.get('streamSettings',{}),main_domain)==(net,sec,names,path))
+        if not enabled:
+            match = runtime is None
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        match = None
+    check('Согласованность маршрута SQLite и Xray','SQLite and Xray route consistency',match)
+
+    if enabled and bind == '127.0.0.1':
+        if sec == 'reality':
+            print(tr('  Обычный TLS проверяет сайт REALITY target.',
+                     '  A regular TLS probe checks the REALITY target site.'))
+        # Bound local probes even if an inbound has many SNI aliases.
+        tls_probe(net,names[0])
+        if len(names)>1:
+            print(tr('  Проверено одно SNI из списка.','  Probed one SNI from the list.'))
+    log = command('journalctl','-b','-u','x-ui.service','-n','300','--no-pager','-o','cat')
+    for transport in ('REALITY','XHTTP'):
+        matches = None if not log or log.returncode else sum(
+            bool(re.search(rf'{transport}|'+('splithttp' if transport=='XHTTP' else 'reality'),
+                           line,re.I) and re.search(r'error|failed|timeout|fatal|panic',line,re.I))
+            for line in log.stdout.splitlines())
+        print(f"  {tr('Совпадения в журнале всей службы','Journal matches for the whole service')} · {transport} · " +
+              ('—' if matches is None else str(matches)))
+    print(tr('  Для проверки внешнего маршрута, авторизации и передачи данных нужен клиент.',
+             '  External routing, authentication and data transfer require a client test.'))
+
+if __name__ == '__main__':
+    database, config, main_domain, inbound_id, lang = sys.argv[1:]
+    run(database, config, main_domain, inbound_id)
+CONNECTION_DIAG
+}
+
 action_status_menu() {
     local choice
     while true; do
         status_menu_heading "Статус служб" "Service status"
         status_menu_item 1 "📋 Общая проверка служб" "📋 General service check"
         status_menu_item 2 "📊 Диагностика Xray и памяти" "📊 Xray and memory diagnostics"
+        status_menu_item 3 "🔌 Диагностика подключений" "🔌 Connection diagnostics"
         status_menu_item 0 "↩  Назад" "↩  Back"
         read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" choice || return 0
         case "${choice//[[:space:]]/}" in
             1) action_status; pause || return 0 ;;
             2) action_xray_menu ;;
+            3) connection_diagnostics; pause || return 0 ;;
             0) return 0 ;;
             "") ;;
             *) msg_wrn "Выберите номер из списка." "Choose a number from the list."; pause || return 0 ;;
@@ -5937,7 +6430,7 @@ show_menu() {
     clear 2>/dev/null || true
     box_border "╔" "╗"
     box_line ""
-    box_line "xpro v${XPRO_VERSION} — Secure VPN Deploy" "1;37"
+    box_line "xpro v${XPRO_DISPLAY_VERSION} — Secure VPN Deploy" "1;37"
     box_line "3x-ui · Nginx SNI · Reality · Fail2ban · GeoIP · 443" "$HEAD_SUB"
     box_line ""
     box_border "╚" "╝"
@@ -5954,7 +6447,7 @@ show_menu() {
         [[ $GEOIP_ENABLED == y ]] && say "  GeoIP:   ${ESC}[1;32mвключён${ESC}[0m (панель и дашборд — только ${GEOIP_ALLOW_COUNTRY} и whitelist)" "  GeoIP:     ${ESC}[1;32menabled${ESC}[0m (panel and dashboard — only ${GEOIP_ALLOW_COUNTRY} and the whitelist)"
     fi
     echo
-    # Пункты про саму панель без установленной 3x-ui не показываем: вместо них — установка.
+    # Keep the same item numbers before and after installation.
     INSTALLED=n
     [[ -f "$STATE_FILE" && -f "$XUIDB" ]] && INSTALLED=y
 
@@ -5966,6 +6459,8 @@ show_menu() {
     else
         say "  ${ESC}[1;32m[1]${ESC}[0m 🚀 Установить 3x-ui с нуля (Nginx, SSL, UFW, БД)" \
             "  ${ESC}[1;32m[1]${ESC}[0m 🚀 Install 3x-ui from scratch (Nginx, SSL, UFW, DB)"
+        say "  ${ESC}[2m[2] 👥 Управление пользователями (после установки)${ESC}[0m" \
+            "  ${ESC}[2m[2] 👥 Manage users (after installation)${ESC}[0m"
     fi
     say "  ${ESC}[1;32m[3]${ESC}[0m 🛠  Настройки сервера (подключения, заглушка, пути, защита, язык / language)" \
         "  ${ESC}[1;32m[3]${ESC}[0m 🛠  Server settings (connections, decoy site, paths, protection, language / язык)"
@@ -6118,7 +6613,7 @@ main_menu() {
         echo
         case "$choice" in
             1) if [[ $INSTALLED == y ]]; then action_access; else action_install; fi; pause ;;
-            2) if [[ $INSTALLED == y ]]; then action_users; else msg_wrn "Этот пункт появится после установки 3x-ui (пункт [1])." "This item appears after 3x-ui is installed (item [1])."; sleep 2; fi ;;
+            2) if [[ $INSTALLED == y ]]; then action_users; else msg_wrn "Этот пункт доступен после установки 3x-ui (пункт [1])." "This item is available after installing 3x-ui (item [1])."; sleep 2; fi ;;
             3) action_settings ;;
             4) action_status_menu ;;
             5) action_updates ;;
@@ -6130,24 +6625,91 @@ main_menu() {
 }
 
 # ─── Защита от неправильного запуска ─────────────────────────────────────────
+LOCK_FILE="/run/xpro.lock"
+xray_recorder_pid=""
+
+lock_start_ticks() {
+    local pid="$1" line
+    local -a fields
+    [[ $pid =~ ^[1-9][0-9]{0,9}$ ]] || return 1
+    IFS= read -r line 2>/dev/null < "/proc/$pid/stat" || return 1
+    read -r -a fields <<< "${line##*) }"
+    [[ ${fields[0]:-} != Z && ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "${fields[19]}"
+}
+
+report_busy_lock() {
+    local pid ticks started
+    if read -r pid ticks started < "$LOCK_FILE" &&
+        [[ $pid =~ ^[1-9][0-9]{0,9}$ && $ticks =~ ^[0-9]+$ &&
+           $started =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] &&
+        [[ "/proc/$pid/fd/9" -ef "$LOCK_FILE" && "$(lock_start_ticks "$pid")" == "$ticks" ]]; then
+        msg_inf "Владелец: PID $pid · запуск $started. Проверка: sudo ps -p $pid -o pid,ppid,tty,stat,lstart,comm" \
+                "Owner: PID $pid · started $started. Inspect: sudo ps -p $pid -o pid,ppid,tty,stat,lstart,comm" >&2
+    else
+        msg_inf "PID владельца не подтверждён. Найдите процессы с открытым файлом: sudo fuser -v $LOCK_FILE" \
+                "Owner PID could not be verified. Find processes with the file open: sudo fuser -v $LOCK_FILE" >&2
+    fi
+    msg_inf "Дождитесь завершения операции или отката. Файл блокировки удалять не нужно." \
+            "Wait for the operation or rollback to finish. Leave the lock file in place." >&2
+}
+
+acquire_lock() {
+    local pid="$BASHPID" ticks started rc=0
+    # Keep one inode for both existing and upgraded xpro sessions.
+    if [[ -L "$LOCK_FILE" || ( -e "$LOCK_FILE" && ! -f "$LOCK_FILE" ) ]] ||
+        ! (umask 077; : >>"$LOCK_FILE") || [[ ! -O "$LOCK_FILE" ]] ||
+        ! exec 9>>"$LOCK_FILE"; then
+        die "Не удалось открыть файл блокировки." "Unable to open the lock file."
+    fi
+    flock -n -E 75 9 || rc=$?
+    if (( rc == 75 )); then
+        report_busy_lock
+        die "Другой экземпляр xpro уже запущен." "Another xpro session is running."
+    elif (( rc != 0 )); then
+        die "Не удалось получить блокировку xpro." "Unable to acquire the xpro lock."
+    fi
+    chmod 600 -- "$LOCK_FILE" || die "Не удалось защитить файл блокировки." "Unable to secure the lock file."
+    if ticks=$(lock_start_ticks "$pid") && started=$(date -u '+%Y-%m-%dT%H:%M:%SZ'); then
+        printf '%s %s %s\n' "$pid" "$ticks" "$started" > "$LOCK_FILE"
+    fi
+}
+
+record_memory_history() {
+    # This worker holds the separate history lock. The session keeps fd 9.
+    xray_diagnostics record 9>&- &
+    xray_recorder_pid=$!
+    wait "$xray_recorder_pid" || :
+    xray_recorder_pid=""
+}
+
+session_signal() {
+    local status="$1"
+    if [[ -n "$xray_recorder_pid" ]]; then
+        kill -TERM "$xray_recorder_pid" 2>/dev/null || :
+        wait "$xray_recorder_pid" 2>/dev/null || :
+        xray_recorder_pid=""
+        (( status == 130 )) && return 0
+    fi
+    # Transactions and their rollback subprocesses keep fd 9 until they exit.
+    exit "$status"
+}
+
+session_signals() {
+    trap 'session_signal 129' HUP
+    trap 'session_signal 143' TERM
+    trap 'session_signal 130' INT
+}
+
 # Меню интерактивное: без терминала (curl ... | bash, cron) оно читало бы пустой ввод бесконечно.
 if [[ ! -t 0 ]]; then
     echo "xpro: нужен интерактивный терминал. Скачайте скрипт в файл и запустите: sudo bash xpro.sh"
     echo "xpro: an interactive terminal is required. Save the script to a file and run: sudo bash xpro.sh"
     exit 1
 fi
-# Два одновременных запуска (например, из двух окон SSH) испортили бы базу и конфиги друг другу.
-# Блокировка — файл с PID. Прежний вариант (flock на открытом дескрипторе) залипал: после обрыва SSH
-# дескриптор продолжали держать дочерние процессы, и скрипт больше не запускался. Теперь при старте
-# проверяется, жив ли записанный процесс и действительно ли это xpro; мёртвая блокировка перехватывается сама.
-LOCK_FILE="/run/xpro.lock"
-
-acquire_lock() {
-    exec 9>>"$LOCK_FILE" || exit 1
-    flock -n 9 || die "Другой экземпляр xpro уже запущен." "Another xpro session is running."
-}
-
+load_lang || :
 acquire_lock
+session_signals
 
 # Обновляем созданные предыдущими версиями cron-скрипты при первом запуске волны.
 if [[ -f "$GEOIP_UPDATER" ]] && ! grep -Fq 'get_with_prefix_len' "$GEOIP_UPDATER"; then

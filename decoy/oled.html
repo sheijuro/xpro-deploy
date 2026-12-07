@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Halcyon Lab — notes on infrastructure, small tools and quiet software.">
+<meta name="color-scheme" content="dark">
+<title>Halcyon Lab</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23000'/%3E%3Ccircle cx='16' cy='16' r='7' fill='none' stroke='%2322c55e' stroke-width='3'/%3E%3C/svg%3E">
+<style>
+  :root{
+    --bg:#000;--panel:#050505;--line:#1c1c1c;--line2:#2a2a2a;
+    --text:#f5f5f5;--muted:#8a8a8a;--dim:#5a5a5a;
+    --acc:#22c55e;--acc2:#16a34a;--warn:#f59e0b;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;background:var(--bg);color:var(--text);font:16px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
+  a{color:inherit;text-decoration:none}
+  ::selection{background:var(--acc);color:#000}
+
+  /* ── Шапка ── */
+  header{position:sticky;top:0;z-index:10;background:rgba(0,0,0,.85);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+  .bar{max-width:1080px;margin:0 auto;padding:14px 20px;display:flex;align-items:center;gap:20px}
+  .logo{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:.02em}
+  .logo i{width:12px;height:12px;border-radius:50%;border:2px solid var(--acc);box-shadow:0 0 12px rgba(34,197,94,.6)}
+  nav{display:flex;gap:4px;margin-left:auto}
+  nav a{padding:6px 12px;border-radius:8px;color:var(--muted);font-size:.92rem;transition:color .2s,background .2s}
+  nav a:hover,nav a.on{color:var(--text);background:#0d0d0d}
+  .clock{font:600 .85rem var(--mono);color:var(--muted);min-width:76px;text-align:right}
+
+  main{max-width:1080px;margin:0 auto;padding:0 20px}
+  section{padding:72px 0 8px}
+  h2{font-size:1.1rem;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);font-weight:600;margin:0 0 24px;display:flex;align-items:center;gap:12px}
+  h2:after{content:"";flex:1;height:1px;background:var(--line)}
+
+  /* ── Первый экран ── */
+  .hero{padding:96px 0 40px}
+  .tag{display:inline-flex;align-items:center;gap:8px;font:.78rem var(--mono);color:var(--acc);border:1px solid #14321f;padding:5px 12px;border-radius:999px;background:#03140a}
+  .tag b{width:7px;height:7px;border-radius:50%;background:var(--acc);animation:pulse 2s infinite}
+  h1{font-size:clamp(2.2rem,6vw,4rem);line-height:1.05;margin:22px 0 18px;letter-spacing:-.02em;font-weight:800}
+  h1 span{color:var(--acc)}
+  .lead{max-width:620px;color:var(--muted);font-size:1.12rem;margin:0}
+  .typed{font:1rem var(--mono);color:var(--text);margin-top:26px;min-height:1.6em}
+  .typed:after{content:"";display:inline-block;width:.55em;height:1.05em;background:var(--acc);vertical-align:text-bottom;margin-left:2px;animation:blink 1s steps(1) infinite}
+  .cta{display:flex;gap:12px;margin-top:34px;flex-wrap:wrap}
+  .btn{display:inline-flex;align-items:center;gap:8px;padding:11px 20px;border-radius:10px;border:1px solid var(--line2);font-weight:600;font-size:.95rem;cursor:pointer;background:transparent;color:var(--text);transition:border-color .2s,transform .2s}
+  .btn:hover{border-color:var(--acc);transform:translateY(-1px)}
+  .btn.p{background:var(--acc);color:#000;border-color:var(--acc)}
+
+  /* ── Карточки статистики ── */
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:56px}
+  .stat{border:1px solid var(--line);border-radius:14px;padding:18px;background:var(--panel)}
+  .stat small{display:block;color:var(--muted);font-size:.8rem;margin-bottom:6px}
+  .stat strong{font:700 1.6rem var(--mono)}
+
+  /* ── Статус ── */
+  .status{display:grid;grid-template-columns:1.3fr 1fr;gap:16px}
+  .card{border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:22px}
+  .card h3{margin:0 0 4px;font-size:1rem}
+  .card p.sub{margin:0 0 16px;color:var(--muted);font-size:.88rem}
+  canvas{width:100%;height:150px;display:block}
+  .svc{list-style:none;margin:0;padding:0}
+  .svc li{display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--line);font-size:.94rem}
+  .svc li:last-child{border:0}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--acc);box-shadow:0 0 10px rgba(34,197,94,.7)}
+  .dot.w{background:var(--warn);box-shadow:0 0 10px rgba(245,158,11,.6)}
+  .svc span.ms{margin-left:auto;font:.82rem var(--mono);color:var(--muted)}
+
+  /* ── Проекты ── */
+  .filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px}
+  .chip{font-size:.85rem;padding:6px 14px;border-radius:999px;border:1px solid var(--line2);color:var(--muted);background:transparent;cursor:pointer;transition:all .2s}
+  .chip:hover{color:var(--text)}
+  .chip.on{color:#000;background:var(--text);border-color:var(--text)}
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .proj{border:1px solid var(--line);border-radius:16px;padding:22px;background:var(--panel);transition:border-color .25s,transform .25s,opacity .25s}
+  .proj:hover{border-color:#2f2f2f;transform:translateY(-3px)}
+  .proj.hide{display:none}
+  .proj h3{margin:0 0 8px;font-size:1.05rem;display:flex;justify-content:space-between;gap:10px}
+  .proj h3 em{font:normal .75rem var(--mono);color:var(--dim)}
+  .proj p{color:var(--muted);font-size:.92rem;margin:0 0 16px}
+  .tags{display:flex;gap:6px;flex-wrap:wrap}
+  .tags span{font:.72rem var(--mono);color:var(--muted);border:1px solid var(--line2);padding:2px 8px;border-radius:6px}
+
+  /* ── Заметки ── */
+  details{border-bottom:1px solid var(--line);padding:18px 0}
+  details:first-of-type{border-top:1px solid var(--line)}
+  summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:16px;font-weight:600}
+  summary::-webkit-details-marker{display:none}
+  summary time{font:.8rem var(--mono);color:var(--dim);min-width:92px}
+  summary:after{content:"+";margin-left:auto;color:var(--muted);font:1.3rem var(--mono);transition:transform .2s}
+  details[open] summary:after{transform:rotate(45deg);color:var(--acc)}
+  details p{color:var(--muted);margin:12px 0 0 108px;max-width:640px}
+
+  /* ── Терминал ── */
+  .term{border:1px solid var(--line);border-radius:16px;overflow:hidden;background:#000}
+  .term-top{display:flex;align-items:center;gap:7px;padding:11px 14px;border-bottom:1px solid var(--line);background:#050505}
+  .term-top i{width:11px;height:11px;border-radius:50%;background:#1f1f1f}
+  .term-top span{margin-left:10px;font:.8rem var(--mono);color:var(--dim)}
+  .term-body{height:280px;overflow-y:auto;padding:16px;font:.9rem/1.65 var(--mono)}
+  .term-body .l{white-space:pre-wrap;word-break:break-word}
+  .term-body .c{color:var(--muted)}
+  .term-body .g{color:var(--acc)}
+  .term-in{display:flex;align-items:center;gap:8px;padding:12px 16px;border-top:1px solid var(--line);font:.9rem var(--mono)}
+  .term-in b{color:var(--acc);font-weight:600}
+  .term-in input{flex:1;background:transparent;border:0;outline:0;color:var(--text);font:inherit;caret-color:var(--acc)}
+
+  footer{max-width:1080px;margin:80px auto 0;padding:28px 20px 40px;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;color:var(--dim);font-size:.85rem}
+  footer .m{font-family:var(--mono)}
+
+  .reveal{opacity:0;transform:translateY(14px);transition:opacity .6s ease,transform .6s ease}
+  .reveal.in{opacity:1;transform:none}
+
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+  @keyframes blink{50%{opacity:0}}
+
+  @media (max-width:860px){
+    .stats{grid-template-columns:repeat(2,1fr)}
+    .status{grid-template-columns:1fr}
+    .grid{grid-template-columns:1fr}
+    details p{margin-left:0}
+  }
+  @media (max-width:560px){
+    nav{display:none}
+    .bar{gap:12px}
+    .clock{margin-left:auto}
+    .hero{padding-top:64px}
+    summary time{min-width:0}
+    summary{flex-wrap:wrap;gap:4px 12px}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *{animation:none!important;transition:none!important}
+    .reveal{opacity:1;transform:none}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="bar">
+    <a class="logo" href="#top"><i></i>Halcyon Lab</a>
+    <nav>
+      <a href="#status">Status</a>
+      <a href="#projects">Projects</a>
+      <a href="#notes">Notes</a>
+      <a href="#terminal">Terminal</a>
+    </nav>
+    <div class="clock" id="clock" title="UTC">--:--:--</div>
+  </div>
+</header>
+
+<main id="top">
+  <div class="hero">
+    <span class="tag"><b></b>all systems operational</span>
+    <h1>Quiet software,<br><span>reliable</span> infrastructure.</h1>
+    <p class="lead">Halcyon Lab is a small independent studio. We build lightweight tools, run our own infrastructure and write down what we learn along the way.</p>
+    <div class="typed" id="typed"></div>
+    <div class="cta">
+      <a class="btn p" href="#projects">Browse projects</a>
+      <a class="btn" href="#terminal">Open terminal</a>
+    </div>
+
+    <div class="stats">
+      <div class="stat"><small>Uptime</small><strong id="uptime">99.98%</strong></div>
+      <div class="stat"><small>Projects</small><strong data-count="12">0</strong></div>
+      <div class="stat"><small>Notes published</small><strong data-count="48">0</strong></div>
+      <div class="stat"><small>Regions</small><strong data-count="3">0</strong></div>
+    </div>
+  </div>
+
+  <section id="status" class="reveal">
+    <h2>Status</h2>
+    <div class="status">
+      <div class="card">
+        <h3>Response time</h3>
+        <p class="sub">Median latency over the last minutes, refreshed live</p>
+        <canvas id="chart" aria-label="Response time chart" role="img"></canvas>
+      </div>
+      <div class="card">
+        <h3>Services</h3>
+        <p class="sub" id="checked">Checked just now</p>
+        <ul class="svc" id="svc">
+          <li><i class="dot"></i>Website<span class="ms">— ms</span></li>
+          <li><i class="dot"></i>API<span class="ms">— ms</span></li>
+          <li><i class="dot"></i>Object storage<span class="ms">— ms</span></li>
+          <li><i class="dot"></i>Build runners<span class="ms">— ms</span></li>
+          <li><i class="dot"></i>Mail relay<span class="ms">— ms</span></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section id="projects" class="reveal">
+    <h2>Projects</h2>
+    <div class="filters" id="filters">
+      <button class="chip on" data-f="all">All</button>
+      <button class="chip" data-f="tools">Tools</button>
+      <button class="chip" data-f="infra">Infrastructure</button>
+      <button class="chip" data-f="writing">Writing</button>
+    </div>
+    <div class="grid" id="grid">
+      <article class="proj" data-c="tools"><h3>tidyfs <em>v2.4</em></h3><p>A single binary that keeps project folders clean: finds stale build output and duplicate assets.</p><div class="tags"><span>cli</span><span>rust</span></div></article>
+      <article class="proj" data-c="infra"><h3>lighthouse <em>v1.1</em></h3><p>Tiny uptime monitor that runs on a single VPS and sends one calm message when something breaks.</p><div class="tags"><span>monitoring</span><span>go</span></div></article>
+      <article class="proj" data-c="tools"><h3>notewell <em>v0.9</em></h3><p>Plain-text notes with instant search. No accounts, no sync service, just files on disk.</p><div class="tags"><span>desktop</span><span>markdown</span></div></article>
+      <article class="proj" data-c="infra"><h3>harbor-config <em>stable</em></h3><p>Our reference setup for small servers: firewall rules, backups and log rotation in one place.</p><div class="tags"><span>linux</span><span>ansible</span></div></article>
+      <article class="proj" data-c="writing"><h3>Field notes <em>series</em></h3><p>Long-form write-ups about running services for years without a dedicated operations team.</p><div class="tags"><span>essays</span></div></article>
+      <article class="proj" data-c="writing"><h3>Small web <em>guide</em></h3><p>A practical guide to fast, light websites: fewer requests, no trackers, readable on any device.</p><div class="tags"><span>guide</span><span>web</span></div></article>
+    </div>
+  </section>
+
+  <section id="notes" class="reveal">
+    <h2>Notes</h2>
+    <details open><summary><time>this week</time>Backups you never test are not backups</summary><p>Once a month we restore a random backup onto a clean machine. It takes an hour and has saved us twice. The procedure is written down so anyone on the team can run it.</p></details>
+    <details><summary><time>last month</time>Why we moved to a single region</summary><p>Two regions doubled the cost and the number of things that could go wrong. For our scale, one well-monitored region with tested backups turned out to be more reliable.</p></details>
+    <details><summary><time>earlier</time>Notes on boring technology</summary><p>We pick tools that have been around for at least five years. New is fun for side projects; for things people depend on, predictable wins.</p></details>
+    <details><summary><time>earlier</time>Writing changelogs people actually read</summary><p>One line per change, written for the user, not the developer. If a change needs a paragraph, it probably needs a guide instead.</p></details>
+  </section>
+
+  <section id="terminal" class="reveal">
+    <h2>Terminal</h2>
+    <div class="term">
+      <div class="term-top"><i></i><i></i><i></i><span>guest@halcyon: ~</span></div>
+      <div class="term-body" id="out" aria-live="polite"></div>
+      <label class="term-in"><b>guest@halcyon:~$</b><input id="cmd" autocomplete="off" spellcheck="false" aria-label="Command" placeholder="type help"></label>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span>© <span id="year"></span> Halcyon Lab. Built with plain HTML.</span>
+  <span class="m" id="build">build —</span>
+</footer>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  // Часы UTC
+  const pad = n => String(n).padStart(2, "0");
+  const tick = () => { const d = new Date(); $("#clock").textContent = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`; };
+  tick(); setInterval(tick, 1000);
+
+  $("#year").textContent = new Date().getFullYear();
+  $("#build").textContent = "build " + (Date.now() % 0xfffff).toString(16).padStart(5, "0");
+
+  // Печатающаяся строка
+  const lines = ["$ uptime  →  up 214 days", "$ deploy --quiet  →  done in 3.2s", "$ backup verify  →  ok, 0 errors"];
+  const typed = $("#typed");
+  let li = 0, ci = 0, del = false;
+  const type = () => {
+    const s = lines[li];
+    if (calm) { typed.textContent = s; return; }
+    typed.textContent = s.slice(0, ci);
+    if (!del && ci < s.length) { ci++; setTimeout(type, 45); }
+    else if (!del) { del = true; setTimeout(type, 1800); }
+    else if (ci > 0) { ci--; setTimeout(type, 18); }
+    else { del = false; li = (li + 1) % lines.length; setTimeout(type, 300); }
+  };
+  type();
+
+  // Счётчики
+  const countUp = el => {
+    const end = +el.dataset.count, t0 = performance.now(), dur = 1200;
+    const step = t => { const p = Math.min(1, (t - t0) / dur); el.textContent = Math.round(end * (1 - Math.pow(1 - p, 3))); if (p < 1) requestAnimationFrame(step); };
+    calm ? (el.textContent = end) : requestAnimationFrame(step);
+  };
+
+  // Появление блоков при прокрутке
+  const io = new IntersectionObserver(es => es.forEach(e => {
+    if (!e.isIntersecting) return;
+    e.target.classList.add("in");
+    $$("[data-count]", e.target).forEach(countUp);
+    io.unobserve(e.target);
+  }), { threshold: .12 });
+  $$(".reveal").forEach(el => io.observe(el));
+  io.observe($(".stats"));
+
+  // Подсветка пункта навигации
+  const links = $$("nav a");
+  const nio = new IntersectionObserver(es => es.forEach(e => {
+    if (e.isIntersecting) links.forEach(a => a.classList.toggle("on", a.getAttribute("href") === "#" + e.target.id));
+  }), { rootMargin: "-45% 0px -50% 0px" });
+  $$("section[id]").forEach(s => nio.observe(s));
+
+  // График задержки
+  const cv = $("#chart"), ctx = cv.getContext("2d");
+  let data = Array.from({ length: 48 }, (_, i) => 38 + Math.sin(i / 4) * 6 + Math.random() * 8);
+  const draw = () => {
+    const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+    cv.width = w * dpr; cv.height = h * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    const max = 80, x = i => (i / (data.length - 1)) * w, y = v => h - (v / max) * (h - 16) - 8;
+    ctx.strokeStyle = "#141414"; ctx.lineWidth = 1;
+    for (let g = 1; g < 4; g++) { const gy = (h / 4) * g; ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke(); }
+    const grad = ctx.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0, "rgba(34,197,94,.25)"); grad.addColorStop(1, "rgba(34,197,94,0)");
+    ctx.beginPath(); data.forEach((v, i) => i ? ctx.lineTo(x(i), y(v)) : ctx.moveTo(x(i), y(v)));
+    ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath(); ctx.fillStyle = grad; ctx.fill();
+    ctx.beginPath(); data.forEach((v, i) => i ? ctx.lineTo(x(i), y(v)) : ctx.moveTo(x(i), y(v)));
+    ctx.strokeStyle = "#22c55e"; ctx.lineWidth = 2; ctx.stroke();
+    const lv = data[data.length - 1];
+    ctx.fillStyle = "#22c55e"; ctx.beginPath(); ctx.arc(x(data.length - 1) - 2, y(lv), 3.5, 0, 7); ctx.fill();
+    ctx.fillStyle = "#8a8a8a"; ctx.font = "12px ui-monospace,Menlo,Consolas,monospace"; ctx.textAlign = "right";
+    ctx.fillText(Math.round(lv) + " ms", w - 6, 14);
+  };
+  draw(); addEventListener("resize", draw);
+
+  const svc = $$("#svc li");
+  let lastCheck = Date.now();
+  const refresh = () => {
+    const last = data[data.length - 1];
+    data.push(Math.max(18, Math.min(72, last + (Math.random() - .5) * 9)));
+    data.shift(); draw();
+    svc.forEach((li, i) => {
+      const ms = Math.round(20 + i * 7 + Math.random() * 18);
+      li.querySelector(".ms").textContent = ms + " ms";
+      li.querySelector(".dot").classList.toggle("w", ms > 58);
+    });
+    lastCheck = Date.now();
+  };
+  refresh();
+  if (!calm) setInterval(refresh, 2500);
+  setInterval(() => { const s = Math.round((Date.now() - lastCheck) / 1000); $("#checked").textContent = s < 2 ? "Checked just now" : `Checked ${s}s ago`; }, 1000);
+
+  // Фильтр проектов
+  $("#filters").addEventListener("click", e => {
+    const b = e.target.closest(".chip"); if (!b) return;
+    $$(".chip").forEach(c => c.classList.toggle("on", c === b));
+    $$(".proj").forEach(p => p.classList.toggle("hide", b.dataset.f !== "all" && p.dataset.c !== b.dataset.f));
+  });
+
+  // Терминал
+  const out = $("#out"), cmd = $("#cmd"), hist = []; let hi = 0;
+  const print = (t, cls = "") => { const d = document.createElement("div"); d.className = "l " + cls; d.textContent = t; out.appendChild(d); out.scrollTop = out.scrollHeight; };
+  const cmds = {
+    help: () => "Available commands:\n  about      who we are\n  projects   list of projects\n  status     current service status\n  whoami     you\n  date       current time (UTC)\n  echo TEXT  repeat text\n  clear      clear the screen",
+    about: () => "Halcyon Lab — a small independent studio.\nWe build lightweight tools and run our own infrastructure.",
+    projects: () => $$(".proj h3").map(h => "  • " + h.firstChild.textContent.trim()).join("\n"),
+    status: () => svc.map(li => "  " + li.childNodes[1].textContent.trim().padEnd(16) + li.querySelector(".ms").textContent).join("\n") + "\n  all systems operational",
+    whoami: () => "guest",
+    date: () => new Date().toUTCString(),
+    sudo: () => "guest is not in the sudoers file. This incident will be reported.",
+    ls: () => "notes/  projects/  README.txt",
+    "cat": a => a[0] === "README.txt" ? "Thanks for stopping by." : "cat: " + (a[0] || "") + ": No such file or directory",
+    echo: a => a.join(" "),
+    clear: () => { out.innerHTML = ""; return null; }
+  };
+  print("Halcyon Lab shell. Type 'help' to see available commands.", "c");
+  cmd.addEventListener("keydown", e => {
+    if (e.key === "ArrowUp") { if (hi > 0) { hi--; cmd.value = hist[hi]; } e.preventDefault(); return; }
+    if (e.key === "ArrowDown") { if (hi < hist.length) { hi++; cmd.value = hist[hi] || ""; } e.preventDefault(); return; }
+    if (e.key !== "Enter") return;
+    const raw = cmd.value.trim(); cmd.value = "";
+    if (!raw) return;
+    hist.push(raw); hi = hist.length;
+    print("guest@halcyon:~$ " + raw, "g");
+    const [name, ...args] = raw.split(/\s+/);
+    const fn = cmds[name.toLowerCase()];
+    const res = fn ? fn(args) : name + ": command not found. Type 'help'.";
+    if (res !== null) print(res, fn ? "" : "c");
+  });
+  $(".term").addEventListener("click", () => cmd.focus());
+})();
+</script>
+</body>
+</html>

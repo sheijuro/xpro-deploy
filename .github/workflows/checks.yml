@@ -1,0 +1,27 @@
+name: xpro checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: bash -n xpro.sh
+      - run: sudo apt-get update && sudo apt-get install -y nginx apache2-utils shellcheck sqlite3
+      - run: python3 -B -m unittest discover -s tests
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install jq==1.13.0
+          "$RUNNER_TEMP/venv/bin/python" tests/transport_smoke.py
+      - run: python3 -B tests/migration_smoke.py
+      - run: python3 -B tests/cli_smoke.py
+      - run: python3 -B tests/menu_smoke.py
+      - run: python3 -B tests/panel_update_smoke.py
+      - run: sudo python3 -B tests/linux_gateway.py
+      - run: sudo python3 -B tests/linux_socket_lifecycle.py
+      - name: ShellCheck warnings and errors
+        run: shellcheck --severity=warning xpro.sh

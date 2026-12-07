@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Орбита — клуб любителей астрономии</title>
+<meta name="description" content="Клуб любителей астрономии «Орбита»: ночи наблюдений, фаза Луны, календарь метеорных потоков.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23000'/%3E%3Cpath d='M20.5 6.5a10 10 0 1 0 5 15.6A8 8 0 0 1 20.5 6.5z' fill='%23e8edf7'/%3E%3Ccircle cx='24' cy='9' r='1.4' fill='%237aa2ff'/%3E%3Ccircle cx='27' cy='14' r='.9' fill='%237aa2ff'/%3E%3C/svg%3E">
+<style>
+:root{
+  --bg:#000;--panel:#0a0a0c;--line:#1c1d22;--text:#e8edf7;--muted:#8a90a0;
+  --accent:#7aa2ff;--accent2:#c792ff;--star:255,255,255;--ok:#5be49b;
+}
+[data-theme="light"]{
+  --bg:#fff;--panel:#fff;--line:#e6e7eb;--text:#101217;--muted:#5f6573;
+  --accent:#2f5bea;--accent2:#8a3ffc;--star:16,18,23;--ok:#138a4b;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--text);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;transition:background .4s,color .4s;overflow-x:hidden}
+a{color:inherit}
+.wrap{max-width:1080px;margin:0 auto;padding:0 20px}
+header{position:sticky;top:0;z-index:10;background:color-mix(in srgb,var(--bg) 82%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.bar{display:flex;align-items:center;justify-content:space-between;height:64px;gap:16px}
+.logo{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:.04em;text-decoration:none}
+.logo svg{width:28px;height:28px}
+nav{display:flex;gap:22px;font-size:14px;color:var(--muted)}
+nav a{text-decoration:none;transition:color .2s}nav a:hover{color:var(--text)}
+.theme{width:40px;height:40px;border-radius:12px;border:1px solid var(--line);background:var(--panel);color:var(--text);cursor:pointer;display:grid;place-items:center;transition:transform .2s}
+.theme:hover{transform:rotate(-15deg)}
+.theme svg{width:18px;height:18px}
+.hero{position:relative;height:min(78vh,640px);overflow:hidden;border-bottom:1px solid var(--line)}
+#sky{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}
+.hero-text{position:absolute;left:0;right:0;bottom:56px;pointer-events:none}
+.hero h1{font-size:clamp(34px,6vw,64px);line-height:1.05;letter-spacing:-.02em;max-width:720px}
+.hero h1 span{background:linear-gradient(90deg,var(--accent),var(--accent2));-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p{margin-top:14px;color:var(--muted);max-width:520px}
+.hint{position:absolute;top:18px;right:20px;font-size:13px;color:var(--muted);background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:6px 14px;display:flex;gap:10px;align-items:center;white-space:nowrap}
+.hint button{border:0;background:none;color:var(--accent);cursor:pointer;font:inherit}
+section{padding:72px 0;border-bottom:1px solid var(--line)}
+h2{font-size:28px;letter-spacing:-.01em;margin-bottom:8px}
+.sub{color:var(--muted);margin-bottom:32px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:24px;transition:border-color .3s,transform .3s}
+.card:hover{border-color:var(--accent);transform:translateY(-3px)}
+.moon-box{display:flex;gap:28px;align-items:center;flex-wrap:wrap}
+#moon{width:150px;height:150px;flex:none}
+.big{font-size:40px;font-weight:700;letter-spacing:-.02em}
+.muted{color:var(--muted)}
+.row{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px dashed var(--line)}
+.row:last-child{border:0}
+.count{display:flex;gap:12px;margin:16px 0}
+.count div{flex:1;text-align:center;background:var(--bg);border:1px solid var(--line);border-radius:14px;padding:12px 4px}
+.count b{display:block;font-size:30px;font-variant-numeric:tabular-nums}
+.count small{color:var(--muted);font-size:12px}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px}
+.tab{border:1px solid var(--line);background:var(--panel);color:var(--muted);padding:8px 16px;border-radius:999px;cursor:pointer;font:inherit;font-size:14px;transition:.2s}
+.tab.on{background:var(--text);color:var(--bg);border-color:var(--text)}
+.obj{display:none}.obj.on{display:block;animation:fade .4s}
+@keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.obj h3{font-size:22px;margin-bottom:6px}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-top:18px}
+.facts div{border:1px solid var(--line);border-radius:12px;padding:12px}
+.facts small{color:var(--muted);display:block;font-size:12px}
+form{display:grid;gap:14px;max-width:520px}
+label{font-size:14px;color:var(--muted);display:grid;gap:6px}
+input,select{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:12px 14px;font:inherit;outline:none;transition:border-color .2s}
+input:focus,select:focus{border-color:var(--accent)}
+.btn{background:var(--accent);color:#fff;border:0;border-radius:12px;padding:13px 20px;font:inherit;font-weight:600;cursor:pointer;transition:filter .2s}
+.btn:hover{filter:brightness(1.1)}
+.toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,120px);background:var(--text);color:var(--bg);padding:12px 20px;border-radius:12px;transition:transform .35s;z-index:20;font-size:15px}
+.toast.show{transform:translate(-50%,0)}
+footer{padding:36px 0;color:var(--muted);font-size:14px}
+.foot{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px}
+@media(max-width:720px){nav{display:none}.hero-text{bottom:32px}.hint{left:20px;right:auto}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <a class="logo" href="#">
+      <svg viewBox="0 0 32 32"><path d="M20.5 6.5a10 10 0 1 0 5 15.6A8 8 0 0 1 20.5 6.5z" fill="currentColor"/><circle cx="24" cy="9" r="1.4" fill="var(--accent)"/><circle cx="27" cy="14" r=".9" fill="var(--accent)"/></svg>
+      ОРБИТА
+    </a>
+    <nav><a href="#moon-sec">Луна</a><a href="#events">Звездопады</a><a href="#objects">Что смотреть</a><a href="#join">Наблюдения</a></nav>
+    <button class="theme" id="theme" aria-label="Сменить тему"></button>
+  </div>
+</header>
+
+<div class="hero">
+  <canvas id="sky"></canvas>
+  <div class="hint">Созвездий нарисовано: <b id="links">0</b> <button id="clear">очистить</button></div>
+  <div class="hero-text"><div class="wrap">
+    <h1>Небо ближе, <span>чем кажется</span></h1>
+    <p>Клуб любителей астрономии. Выезжаем за город, ставим телескопы и смотрим. Нажмите на две звезды — соедините их линией.</p>
+  </div></div>
+</div>
+
+<main>
+<section id="moon-sec"><div class="wrap">
+  <h2>Луна сегодня</h2>
+  <p class="sub">Считается прямо в браузере по дате на вашем устройстве.</p>
+  <div class="grid">
+    <div class="card moon-box">
+      <svg id="moon" viewBox="0 0 100 100"></svg>
+      <div><div class="big" id="moon-ill">—</div><div id="moon-name" class="muted">—</div></div>
+    </div>
+    <div class="card">
+      <div class="row"><span class="muted">Возраст Луны</span><b id="moon-age">—</b></div>
+      <div class="row"><span class="muted">Следующее новолуние</span><b id="moon-new">—</b></div>
+      <div class="row"><span class="muted">Следующее полнолуние</span><b id="moon-full">—</b></div>
+      <div class="row"><span class="muted">Для наблюдений</span><b id="moon-tip">—</b></div>
+    </div>
+  </div>
+</div></section>
+
+<section id="events"><div class="wrap">
+  <h2>Ближайший звездопад</h2>
+  <p class="sub">Главные метеорные потоки года и сколько до пика осталось.</p>
+  <div class="grid">
+    <div class="card">
+      <div class="muted" id="ev-date">—</div>
+      <div class="big" id="ev-name">—</div>
+      <div class="count"><div><b id="cd-d">0</b><small>дней</small></div><div><b id="cd-h">0</b><small>часов</small></div><div><b id="cd-m">0</b><small>минут</small></div><div><b id="cd-s">0</b><small>секунд</small></div></div>
+      <div class="muted" id="ev-rate">—</div>
+    </div>
+    <div class="card" id="ev-list"></div>
+  </div>
+</div></section>
+
+<section id="objects"><div class="wrap">
+  <h2>Что смотреть в телескоп</h2>
+  <p class="sub">С этого обычно начинают новички в клубе.</p>
+  <div class="tabs" id="tabs"></div>
+  <div class="card" id="obj-box"></div>
+</div></section>
+
+<section id="join"><div class="wrap">
+  <h2>Ночь наблюдений</h2>
+  <p class="sub">Собираемся по субботам, если небо ясное. Телескопы — наши, тёплый чай — тоже.</p>
+  <form id="form">
+    <label>Как вас зовут<input id="f-name" required maxlength="60" placeholder="Анна"></label>
+    <label>Дата<select id="f-date"></select></label>
+    <label>Опыт<select><option>Ни разу не смотрел в телескоп</option><option>Немного смотрел</option><option>Есть свой телескоп</option></select></label>
+    <button class="btn">Записаться</button>
+  </form>
+</div></section>
+</main>
+
+<footer><div class="wrap foot"><span>© <span id="year"></span> Клуб «Орбита»</span><span>Ясного неба!</span></div></footer>
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+  var root=document.documentElement, btn=document.getElementById('theme');
+  var sun='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>';
+  var moon='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>';
+  function set(t){root.setAttribute('data-theme',t);btn.innerHTML=t==='dark'?sun:moon;try{localStorage.setItem('orbita-theme',t)}catch(e){}}
+  var saved=null;try{saved=localStorage.getItem('orbita-theme')}catch(e){}
+  set(saved==='light'?'light':'dark');
+  btn.onclick=function(){set(root.getAttribute('data-theme')==='dark'?'light':'dark')};
+
+  function toast(t){var el=document.getElementById('toast');el.textContent=t;el.classList.add('show');clearTimeout(el._t);el._t=setTimeout(function(){el.classList.remove('show')},2600)}
+  document.getElementById('year').textContent=new Date().getFullYear();
+
+  /* ── Звёздное небо ── */
+  var cv=document.getElementById('sky'),cx=cv.getContext('2d'),stars=[],lines=[],sel=null,mx=0,my=0,W=0,H=0,dpr=1,shoot=null;
+  function rgb(){return getComputedStyle(root).getPropertyValue('--star').trim()}
+  function accent(){return getComputedStyle(root).getPropertyValue('--accent').trim()}
+  function resize(){dpr=Math.min(window.devicePixelRatio||1,2);W=cv.clientWidth;H=cv.clientHeight;cv.width=W*dpr;cv.height=H*dpr;cx.setTransform(dpr,0,0,dpr,0,0);
+    if(!stars.length){var n=Math.round(W*H/2600);for(var i=0;i<n;i++)stars.push({x:Math.random(),y:Math.random(),r:Math.random()*1.4+.3,p:Math.random()*6.3,s:Math.random()*.02+.005,z:Math.random()*.6+.2})}}
+  function pos(s){return{x:s.x*W+(mx-W/2)*s.z*-.02,y:s.y*H+(my-H/2)*s.z*-.02}}
+  function draw(){
+    var c=rgb(),a=accent();cx.clearRect(0,0,W,H);
+    cx.strokeStyle=a;cx.lineWidth=1.2;cx.globalAlpha=.8;
+    lines.forEach(function(l){var p=pos(stars[l[0]]),q=pos(stars[l[1]]);cx.beginPath();cx.moveTo(p.x,p.y);cx.lineTo(q.x,q.y);cx.stroke()});
+    cx.globalAlpha=1;
+    stars.forEach(function(s,i){s.p+=s.s;var p=pos(s),al=.45+Math.sin(s.p)*.35;cx.fillStyle='rgba('+c+','+al+')';cx.beginPath();cx.arc(p.x,p.y,s.r,0,6.283);cx.fill();
+      if(i===sel){cx.strokeStyle=a;cx.beginPath();cx.arc(p.x,p.y,7,0,6.283);cx.stroke()}});
+    if(!shoot&&Math.random()<.004)shoot={x:Math.random()*W,y:Math.random()*H*.5,l:0};
+    if(shoot){shoot.l+=14;var g=cx.createLinearGradient(shoot.x+shoot.l,shoot.y+shoot.l*.45,shoot.x+shoot.l-90,shoot.y+shoot.l*.45-40);g.addColorStop(0,'rgba('+c+',.9)');g.addColorStop(1,'rgba('+c+',0)');cx.strokeStyle=g;cx.lineWidth=1.5;cx.beginPath();cx.moveTo(shoot.x+shoot.l,shoot.y+shoot.l*.45);cx.lineTo(shoot.x+shoot.l-90,shoot.y+shoot.l*.45-40);cx.stroke();if(shoot.l>W*.5)shoot=null}
+    requestAnimationFrame(draw)}
+  cv.addEventListener('mousemove',function(e){var r=cv.getBoundingClientRect();mx=e.clientX-r.left;my=e.clientY-r.top});
+  cv.addEventListener('click',function(e){var r=cv.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top,best=-1,bd=30;
+    stars.forEach(function(s,i){var p=pos(s),d=Math.hypot(p.x-x,p.y-y);if(d<bd){bd=d;best=i}});
+    if(best<0)return;if(sel===null){sel=best;return}
+    if(best!==sel){lines.push([sel,best]);document.getElementById('links').textContent=lines.length;if(lines.length===5)toast('Пять линий — уже почти Большая Медведица')}
+    sel=best});
+  document.getElementById('clear').onclick=function(){lines=[];sel=null;document.getElementById('links').textContent=0};
+  window.addEventListener('resize',resize);resize();requestAnimationFrame(draw);
+
+  /* ── Фаза Луны ── */
+  var SYN=29.530588853,NEW0=Date.UTC(2000,0,6,18,14),DAY=864e5,now=Date.now();
+  var age=((now-NEW0)/DAY)%SYN;if(age<0)age+=SYN;var ph=age/SYN,ill=(1-Math.cos(2*Math.PI*ph))/2;
+  var names=[[.03,'Новолуние'],[.22,'Растущий серп'],[.28,'Первая четверть'],[.47,'Растущая Луна'],[.53,'Полнолуние'],[.72,'Убывающая Луна'],[.78,'Последняя четверть'],[.97,'Убывающий серп'],[1.01,'Новолуние']];
+  var nm='';for(var i=0;i<names.length;i++){if(ph<names[i][0]){nm=names[i][1];break}}
+  function moonSvg(){var r=46,c=50,k=Math.abs(Math.cos(2*Math.PI*ph))*r,d;
+    if(ph<.5){d='M'+c+','+(c-r)+' A'+r+','+r+' 0 0 1 '+c+','+(c+r)+' A'+k+','+r+' 0 0 '+(ph<.25?0:1)+' '+c+','+(c-r)}
+    else{d='M'+c+','+(c-r)+' A'+r+','+r+' 0 0 0 '+c+','+(c+r)+' A'+k+','+r+' 0 0 '+(ph<.75?0:1)+' '+c+','+(c-r)}
+    return '<circle cx="50" cy="50" r="46" fill="#1f2128" stroke="var(--line)"/><path d="'+d+'" fill="#f3f0e6"/>'}
+  document.getElementById('moon').innerHTML=moonSvg();
+  document.getElementById('moon-ill').textContent=Math.round(ill*100)+'%';
+  document.getElementById('moon-name').textContent=nm+' · освещено';
+  document.getElementById('moon-age').textContent=age.toFixed(1)+' сут.';
+  var fmt=function(t){return new Date(t).toLocaleDateString('ru-RU',{day:'numeric',month:'long'})};
+  document.getElementById('moon-new').textContent=fmt(now+(SYN-age)*DAY);
+  document.getElementById('moon-full').textContent=fmt(now+(((SYN/2-age)%SYN+SYN)%SYN)*DAY);
+  document.getElementById('moon-tip').textContent=ill<.35?'Отличная ночь для туманностей':ill<.7?'Хорошо для планет':'Время смотреть на саму Луну';
+
+  /* ── Метеорные потоки ── */
+  var ev=[['Квадрантиды',0,3,'до 110 метеоров в час'],['Лириды',3,22,'около 18 метеоров в час'],['Эта-Аквариды',4,6,'до 50 метеоров в час'],['Персеиды',7,12,'до 100 метеоров в час'],['Ориониды',9,21,'около 20 метеоров в час'],['Леониды',10,17,'около 15 метеоров в час'],['Геминиды',11,14,'до 150 метеоров в час']];
+  var y=new Date().getFullYear(),list=[];
+  ev.forEach(function(e){var t=new Date(y,e[1],e[2],2).getTime();if(t<now-DAY)t=new Date(y+1,e[1],e[2],2).getTime();list.push({n:e[0],t:t,r:e[3]})});
+  list.sort(function(a,b){return a.t-b.t});var next=list[0];
+  document.getElementById('ev-name').textContent=next.n;
+  document.getElementById('ev-date').textContent='Пик — ночь на '+fmt(next.t);
+  document.getElementById('ev-rate').textContent='В пике '+next.r+'. Лучше смотреть после полуночи, вдали от города.';
+  document.getElementById('ev-list').innerHTML=list.map(function(e){return '<div class="row"><span>'+e.n+'</span><span class="muted">'+fmt(e.t)+'</span></div>'}).join('');
+  function tick(){var d=Math.max(0,next.t-Date.now());
+    document.getElementById('cd-d').textContent=Math.floor(d/DAY);document.getElementById('cd-h').textContent=Math.floor(d/36e5)%24;
+    document.getElementById('cd-m').textContent=Math.floor(d/6e4)%60;document.getElementById('cd-s').textContent=Math.floor(d/1e3)%60}
+  tick();setInterval(tick,1000);
+
+  /* ── Объекты ── */
+  var objs=[
+    ['Сатурн','Кольца видны даже в небольшой телескоп с увеличением 50×. Первый взгляд на них многие запоминают навсегда.',[['Расстояние','≈ 1,3 млрд км'],['Спутников','больше 140'],['Нужен телескоп','от 60 мм']]],
+    ['Юпитер','Две тёмные полосы облаков и четыре галилеевых спутника, которые меняют положение за час-другой.',[['Расстояние','≈ 630 млн км'],['Сутки','≈ 10 часов'],['Нужен телескоп','от 50 мм']]],
+    ['Туманность Ориона','Облако газа, где прямо сейчас рождаются звёзды. Зимой видна даже в бинокль.',[['Расстояние','≈ 1340 св. лет'],['Размер','≈ 24 св. года'],['Нужен','бинокль']]],
+    ['Плеяды','Рассеянное скопление молодых голубых звёзд. Невооружённым глазом видно 6–7, в бинокль — десятки.',[['Расстояние','≈ 444 св. года'],['Возраст','≈ 100 млн лет'],['Нужен','глаза']]],
+    ['Туманность Андромеды','Соседняя галактика, свет от которой летел к нам два с половиной миллиона лет.',[['Расстояние','≈ 2,5 млн св. лет'],['Звёзд','≈ триллион'],['Нужен','тёмное небо']]]];
+  var tabs=document.getElementById('tabs'),box=document.getElementById('obj-box');
+  objs.forEach(function(o,i){var b=document.createElement('button');b.className='tab'+(i?'':' on');b.textContent=o[0];b.onclick=function(){show(i)};tabs.appendChild(b);
+    var d=document.createElement('div');d.className='obj'+(i?'':' on');d.innerHTML='<h3>'+o[0]+'</h3><p class="muted">'+o[1]+'</p><div class="facts">'+o[2].map(function(f){return '<div><small>'+f[0]+'</small><b>'+f[1]+'</b></div>'}).join('')+'</div>';box.appendChild(d)});
+  function show(i){[].forEach.call(tabs.children,function(b,j){b.classList.toggle('on',i===j)});[].forEach.call(box.children,function(d,j){d.classList.toggle('on',i===j)})}
+
+  /* ── Запись ── */
+  var sel2=document.getElementById('f-date'),d0=new Date();d0.setHours(20,0,0,0);d0.setDate(d0.getDate()+((6-d0.getDay()+7)%7||7));
+  for(var w=0;w<4;w++){var o=document.createElement('option');o.textContent=d0.toLocaleDateString('ru-RU',{weekday:'long',day:'numeric',month:'long'})+', 20:00';sel2.appendChild(o);d0.setDate(d0.getDate()+7)}
+  document.getElementById('form').onsubmit=function(e){e.preventDefault();var n=document.getElementById('f-name').value.trim()||'Гость';toast(n+', ждём вас! Подробности пришлём за день.');this.reset()};
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="270" viewBox="0 0 1040 270" role="img" aria-labelledby="title description">
+  <title id="title">xpro — Secure VPN Deploy</title>
+  <desc id="description">Self-hosted VPN and proxy infrastructure. A single TCP 443 ingress routes to local services.</desc>
+  <rect x="1" y="1" width="1038" height="268" rx="22" fill="#050605" stroke="#424b45" stroke-width="2"/>
+  <path d="M56 59h28" stroke="#8be4a7" stroke-width="4" stroke-linecap="round"/>
+  <g font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+    <text x="54" y="130" fill="#f3f5f4" font-size="82" font-weight="730" letter-spacing="-5">xpro</text>
+    <text x="57" y="174" fill="#d4ddd7" font-size="27" font-weight="540">Secure VPN Deploy</text>
+    <text x="58" y="218" fill="#9ea9a2" font-size="17">Deploy. Secure. Manage.</text>
+  </g>
+  <g fill="none" stroke="#3d4c43" stroke-width="2">
+    <path d="M696 135h32m111 0h25m-25 0v-64h25m-25 64v64h25"/>
+    <rect x="864" y="52" width="120" height="38" rx="7"/>
+    <rect x="864" y="116" width="120" height="38" rx="7"/>
+    <rect x="864" y="180" width="120" height="38" rx="7"/>
+  </g>
+  <rect x="557" y="108" width="139" height="54" rx="8" fill="#111a14" stroke="#548462"/>
+  <rect x="728" y="116" width="111" height="38" rx="7" fill="#0c100d" stroke="#485c4e"/>
+  <g font-family="ui-monospace, Consolas, monospace" text-anchor="middle" dominant-baseline="central">
+    <text x="626" y="135" fill="#8be4a7" font-size="21">443/tcp</text>
+    <text x="784" y="135" fill="#c4d2c8" font-size="16">Nginx</text>
+    <text x="924" y="71" fill="#bac5be" font-size="15">Xray</text>
+    <text x="924" y="135" fill="#bac5be" font-size="15">3x-ui</text>
+    <text x="924" y="199" fill="#bac5be" font-size="15">Dashboard</text>
+  </g>
+</svg>

@@ -51,12 +51,12 @@ The CLI is available in English and Russian.
 | VLESS, Trojan | TCP | TLS in Xray | Dedicated domain and certificate |
 | VLESS, Trojan, Shadowsocks 2022 | WebSocket, gRPC, XHTTP | TLS at Nginx | Main domain, distinct path or service name |
 
-XHTTP is a transport. Compatibility depends on Xray-core, client versions, configuration, and network conditions.
+Choose a ready-to-use VLESS TCP, gRPC, or XHTTP profile with REALITY or TLS. Advanced mode retains the other combinations. Check fingerprint and XHTTP support for your client version. [Compatibility](docs/NETWORK_COMPATIBILITY.md)
 
 ## 🛡️ Security
 
 - **Network.** UFW limits incoming ports, and Fail2ban protects SSH and HTTP on port 80. Internal services use loopback and Unix sockets.
-- **Admin access.** Standard, GeoIP + whitelist, Whitelist only, and Local only apply to the panel and Dashboard. VPN and subscriptions keep their own routes.
+- **Admin access.** In [3] → [11], choose GeoIP [1], Standard [2], Whitelist only [3], or Local only via SSH [4]. These modes apply to the panel and Dashboard. VPN and subscriptions keep their own routes.
 - **Dashboard.** New passwords use bcrypt. Server-side sessions expire, and sign-in is rate-limited. The HTTP process runs without root privileges, while the privileged handler performs a fixed set of Fail2ban operations.
 - **Updates.** xpro verifies 3x-ui archives and keeps a local snapshot for rollback. Use a VPS snapshot for whole-system recovery.
 
@@ -70,7 +70,9 @@ The optional OLED Dashboard shows active bans, statistics, and history. Filter t
 
 Open `[4] Service status → [2] Xray and memory diagnostics`. Check RSS, PSS, anonymous memory, swap, file descriptors, TCP/UDP sockets, sampled OOM events, and routing indicators. The current report can be exported as sanitized JSON.
 
-History records a sample every **5 minutes**, up to **288 samples** per run and **4 MiB** on disk. Press `Ctrl+C` to stop and retain saved samples. High RSS alone cannot establish a memory leak.
+History records a sample every **5 minutes**, up to **288 samples** per run and **4 MiB** on disk. It shows a per-series summary and an RSS/PSS chart. Press `Ctrl+C` to stop and retain saved samples.
+
+Open [4] → [3] to check a selected inbound, DNS, certificate, ALPN, listener, and route consistency.
 
 ## 🏗️ Architecture
 
@@ -104,7 +106,8 @@ For development testing, use the [script on main](https://raw.githubusercontent.
 
 - [Operations and troubleshooting](docs/OPERATIONS.md) · [Audit and Dashboard security diagram](docs/AUDIT.md#путь-запроса-в-fail2ban-dashboard)
 - [Server acceptance](docs/SERVER_TEST.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/sheijuro/xpro-deploy/releases)
-- [Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md)
+- [Transport matrix](docs/TRANSPORT_TESTS.md) · [iPhone acceptance](docs/IOS_TROUBLESHOOTING.md)
+- [Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md) · [Gallery checklist](docs/screenshots/README.md)
 
 ## ❤️ Credits
 

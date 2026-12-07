@@ -7,7 +7,7 @@
 3. Run the relevant checks from the [workflow](.github/workflows/checks.yml). Record the commands, outcomes, and any checks left for Linux or a disposable VPS. Follow [SERVER_TEST.md](docs/SERVER_TEST.md) when touching systemd, Nginx routing, access policy, or upgrades.
 4. Update both READMEs when changing behavior. For user-facing changes, also update the [changelog](CHANGELOG.md) or relevant release notes. Keep diagrams consistent and add only verified screenshots.
 
-Run privileged integration checks only on a disposable Linux runner or a test VPS you control. Use synthetic data for fixtures. Review screenshots and logs before attaching them, including browser bars and terminal history.
+Run privileged integration checks only on a disposable Linux runner or a test VPS you control. Use synthetic data for fixtures. Review screenshots and logs before attaching them, including browser bars and terminal history. See the [screenshot checklist](docs/screenshots/README.md).
 
 ## Как подготовить изменение
 

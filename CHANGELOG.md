@@ -1,5 +1,16 @@
 # Changelog · История изменений
 
+## 1.8.0-rc.1 (local candidate)
+
+- Fixed GeoIP and whitelist numbering and aligned Russian and English navigation. Kept menu item numbers visible before installation with availability labels.
+- Added PID and UTC start time to lock-conflict diagnostics when the owner can be verified. An interrupted memory recorder can close without keeping the session lock, and configuration transactions retain their kernel lock during rollback.
+- Kept private admin paths and raw panel journal lines out of the automatic availability report.
+- Added VLESS TCP, gRPC, and XHTTP profile shortcuts for REALITY and TLS. Advanced mode retains the existing protocol combinations.
+- Added client fingerprint selection for REALITY and direct TCP + TLS, and XHTTP mode selection for REALITY. In-place edits preserve stream fields, hosts, and externalProxy outside the explicitly selected settings.
+- Added per-inbound DNS, TLS/SNI, ALPN, listeners, and route diagnostics for SQLite, Nginx, and Xray.
+- Added per-series Xray memory summaries and an RSS/PSS chart. Series account for process lifetime and recorded environment changes. Existing history and recorder limits remain supported.
+- Added a reproducible transport acceptance matrix and an iPhone investigation guide. External VPS and client acceptance remain pending.
+
 ## [1.7.0](https://github.com/sheijuro/xpro-deploy/releases/tag/v1.7.0)
 
 ### Added

@@ -1,0 +1,24 @@
+name: Feature proposal · Предложение
+description: Suggest an improvement with a concrete use case and acceptance criteria.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case · Сценарий
+      description: Describe the workflow or operational problem. Keep private details out of the report.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change · Предложение
+      description: Explain the desired behavior and affected platforms or versions.
+    validations:
+      required: true
+  - type: textarea
+    id: tests
+    attributes:
+      label: Acceptance criteria · Критерии проверки
+      description: Describe how to verify the result and which existing behavior should stay compatible.
+    validations:
+      required: true

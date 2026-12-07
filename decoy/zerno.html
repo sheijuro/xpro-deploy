@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Зерно — обжарочная мастерская</title>
+<meta name="description" content="Обжарочная мастерская «Зерно»: свежая обжарка, подбор кофе по вкусу, калькулятор и таймер заваривания.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23000'/%3E%3Cellipse cx='16' cy='16' rx='8' ry='11' transform='rotate(35 16 16)' fill='%23d38b4f'/%3E%3Cpath d='M10.5 22.5c4-3 2.5-8 7-11.5 2-1.5 3-1.6 4-1.7' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+:root{
+  --bg:#000;--panel:#0b0a09;--line:#1f1c19;--text:#f3ede6;--muted:#9a9087;
+  --accent:#e0965a;--accent-ink:#1a0f06;--soft:#16120f;
+}
+[data-theme="light"]{
+  --bg:#fff;--panel:#fff;--line:#ebe7e3;--text:#16120f;--muted:#6b625a;
+  --accent:#b8611f;--accent-ink:#fff;--soft:#f7f4f1;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--text);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;transition:background .4s,color .4s;overflow-x:hidden}
+.wrap{max-width:1080px;margin:0 auto;padding:0 20px}
+header{position:sticky;top:0;z-index:10;background:color-mix(in srgb,var(--bg) 85%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.bar{display:flex;align-items:center;justify-content:space-between;height:64px;gap:16px}
+.logo{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:.08em;text-decoration:none;color:inherit}
+.logo svg{width:26px;height:26px}
+nav{display:flex;gap:22px;font-size:14px}
+nav a{color:var(--muted);text-decoration:none;transition:color .2s}nav a:hover{color:var(--text)}
+.theme{width:40px;height:40px;border-radius:12px;border:1px solid var(--line);background:var(--panel);color:var(--text);cursor:pointer;display:grid;place-items:center;transition:transform .2s}
+.theme:hover{transform:rotate(20deg)}.theme svg{width:18px;height:18px}
+.hero{padding:88px 0 72px;border-bottom:1px solid var(--line);position:relative;overflow:hidden}
+.hero h1{font-size:clamp(36px,6.4vw,72px);line-height:1.02;letter-spacing:-.03em;max-width:760px}
+.hero h1 em{font-style:normal;color:var(--accent)}
+.hero p{color:var(--muted);max-width:520px;margin-top:18px;font-size:18px}
+.beans{position:absolute;right:-40px;top:30px;width:420px;height:420px;opacity:.9;pointer-events:none}
+.beans g{transform-origin:center;animation:float 7s ease-in-out infinite}
+.beans g:nth-child(2){animation-delay:-2s}.beans g:nth-child(3){animation-delay:-4s}
+@keyframes float{50%{transform:translateY(-14px) rotate(6deg)}}
+.stats{display:flex;gap:40px;margin-top:40px;flex-wrap:wrap}
+.stats b{display:block;font-size:30px;letter-spacing:-.02em}.stats span{color:var(--muted);font-size:14px}
+section{padding:72px 0;border-bottom:1px solid var(--line)}
+h2{font-size:30px;letter-spacing:-.02em;margin-bottom:8px}
+.sub{color:var(--muted);margin-bottom:32px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:26px}
+.slider{margin-bottom:20px}
+.slider div{display:flex;justify-content:space-between;font-size:14px;margin-bottom:8px}
+.slider div span{color:var(--muted)}
+input[type=range]{width:100%;accent-color:var(--accent);cursor:pointer}
+.match{display:flex;flex-direction:column;gap:14px;min-height:100%}
+.match .tag{display:inline-block;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--accent);font-weight:700}
+.match h3{font-size:30px;letter-spacing:-.02em;line-height:1.1}
+.notes{display:flex;gap:8px;flex-wrap:wrap}
+.notes span{background:var(--soft);border:1px solid var(--line);border-radius:999px;padding:5px 12px;font-size:14px}
+.meter{display:grid;grid-template-columns:110px 1fr;gap:6px 12px;font-size:14px;align-items:center}
+.meter i{display:block;height:6px;border-radius:6px;background:var(--line);overflow:hidden}
+.meter i b{display:block;height:100%;background:var(--accent);border-radius:6px;transition:width .5s}
+.pct{font-size:14px;color:var(--muted)}
+.price{display:flex;justify-content:space-between;align-items:center;margin-top:auto;padding-top:10px}
+.price b{font-size:24px}
+.btn{background:var(--accent);color:var(--accent-ink);border:0;border-radius:12px;padding:12px 20px;font:inherit;font-weight:700;cursor:pointer;transition:filter .2s,transform .1s}
+.btn:hover{filter:brightness(1.08)}.btn:active{transform:scale(.97)}
+.btn.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
+.seg{display:flex;gap:6px;background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:4px;margin-bottom:20px}
+.seg button{flex:1;border:0;background:none;color:var(--muted);padding:8px;border-radius:9px;cursor:pointer;font:inherit;font-size:14px}
+.seg button.on{background:var(--panel);color:var(--text);box-shadow:0 1px 0 var(--line)}
+.calc-out{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:8px}
+.calc-out div{background:var(--soft);border:1px solid var(--line);border-radius:14px;padding:14px}
+.calc-out small{color:var(--muted);display:block;font-size:13px}
+.calc-out b{font-size:26px;font-variant-numeric:tabular-nums}
+.timer{display:flex;gap:28px;align-items:center;flex-wrap:wrap}
+.ring{position:relative;width:180px;height:180px;flex:none}
+.ring svg{width:100%;height:100%;transform:rotate(-90deg)}
+.ring .t{position:absolute;inset:0;display:grid;place-items:center;text-align:center}
+.ring .t b{font-size:38px;font-variant-numeric:tabular-nums;display:block;line-height:1}
+.ring .t span{font-size:13px;color:var(--muted)}
+.steps-box{flex:1;min-width:240px}
+.steps{list-style:none}
+.steps li{display:flex;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:12px;color:var(--muted);transition:.3s}
+.steps li span:last-child{white-space:nowrap}
+.steps li.on{background:var(--soft);color:var(--text);outline:1px solid var(--accent)}
+.steps li.done{text-decoration:line-through;opacity:.55}
+.actions{display:flex;gap:10px;margin-top:18px}
+.roast{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:22px}
+.roast button{border:1px solid var(--line);background:var(--panel);border-radius:14px;padding:14px 8px;cursor:pointer;color:var(--text);font:inherit;font-size:14px;display:grid;gap:10px;justify-items:center;transition:.2s}
+.roast button i{width:34px;height:46px;border-radius:50%;transform:rotate(25deg);display:block;position:relative}
+.roast button i:after{content:"";position:absolute;left:50%;top:10%;bottom:10%;border-left:2px solid rgba(0,0,0,.45);border-radius:50%;transform:translateX(-50%) rotate(-8deg)}
+.roast button.on{border-color:var(--accent);background:var(--soft)}
+.toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,120px);background:var(--text);color:var(--bg);padding:12px 20px;border-radius:12px;transition:transform .35s;z-index:20}
+.toast.show{transform:translate(-50%,0)}
+.cart{position:relative}
+.cart em{position:absolute;top:-6px;right:-6px;background:var(--accent);color:var(--accent-ink);font-style:normal;font-size:11px;font-weight:700;min-width:18px;height:18px;border-radius:9px;display:grid;place-items:center;transform:scale(0);transition:transform .25s}
+.cart em.on{transform:scale(1)}
+footer{padding:36px 0;color:var(--muted);font-size:14px}
+.foot{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px}
+@media(max-width:720px){nav{display:none}.beans{width:260px;height:260px;right:-80px;top:auto;bottom:-40px;opacity:.35}.roast{grid-template-columns:repeat(2,1fr)}.steps-box{min-width:0;width:100%}.card{padding:20px}.timer{justify-content:center}.steps li{padding:9px 8px;font-size:15px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <a class="logo" href="#"><svg viewBox="0 0 32 32"><ellipse cx="16" cy="16" rx="8" ry="11" transform="rotate(35 16 16)" fill="var(--accent)"/><path d="M10.5 22.5c4-3 2.5-8 7-11.5 2-1.5 3-1.6 4-1.7" fill="none" stroke="var(--bg)" stroke-width="1.8" stroke-linecap="round"/></svg>ЗЕРНО</a>
+    <nav><a href="#pick">Подбор</a><a href="#calc">Пропорции</a><a href="#brew">Таймер</a><a href="#roast">Обжарка</a></nav>
+    <div style="display:flex;gap:10px">
+      <button class="theme cart" aria-label="Корзина" id="cart"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 7h12l-1 13H7z"/><path d="M9 7a3 3 0 0 1 6 0"/></svg><em id="cart-n">0</em></button>
+      <button class="theme" id="theme" aria-label="Сменить тему"></button>
+    </div>
+  </div>
+</header>
+
+<div class="hero"><div class="wrap">
+  <svg class="beans" viewBox="0 0 400 400">
+    <g><ellipse cx="250" cy="130" rx="60" ry="84" transform="rotate(35 250 130)" fill="var(--accent)"/><path d="M212 188c30-22 18-60 52-86 15-11 23-12 30-13" fill="none" stroke="var(--bg)" stroke-width="9" stroke-linecap="round"/></g>
+    <g><ellipse cx="140" cy="270" rx="44" ry="62" transform="rotate(-25 140 270)" fill="var(--line)"/><path d="M120 222c-18 22-2 52-6 82" fill="none" stroke="var(--bg)" stroke-width="7" stroke-linecap="round"/></g>
+    <g><ellipse cx="320" cy="300" rx="34" ry="48" transform="rotate(60 320 300)" fill="var(--muted)" opacity=".5"/></g>
+  </svg>
+  <h1>Кофе, обжаренный <em>на этой неделе</em></h1>
+  <p>Маленькая обжарочная мастерская. Привозим зелёное зерно с ферм, жарим небольшими партиями и отправляем в течение трёх дней после обжарки.</p>
+  <div class="stats"><div><b id="days">—</b><span>с последней обжарки</span></div><div><b>12 кг</b><span>одна партия</span></div><div><b>6</b><span>стран происхождения</span></div></div>
+</div></div>
+
+<main>
+<section id="pick"><div class="wrap">
+  <h2>Подберём кофе по вкусу</h2>
+  <p class="sub">Подвигайте ползунки — карточка покажет зерно, которое подходит лучше всего.</p>
+  <div class="grid">
+    <div class="card">
+      <div class="slider"><div><b>Кислотность</b><span id="v-a">5</span></div><input type="range" min="1" max="10" value="5" id="s-a"></div>
+      <div class="slider"><div><b>Плотность</b><span id="v-b">5</span></div><input type="range" min="1" max="10" value="5" id="s-b"></div>
+      <div class="slider"><div><b>Сладость</b><span id="v-s">5</span></div><input type="range" min="1" max="10" value="5" id="s-s"></div>
+      <p class="muted" style="font-size:14px">Кислотность — яркость, как у ягод. Плотность — насколько кофе «весомый» во рту. Сладость — карамель, мёд, шоколад.</p>
+    </div>
+    <div class="card match" id="match"></div>
+  </div>
+</div></section>
+
+<section id="calc"><div class="wrap">
+  <h2>Калькулятор пропорций</h2>
+  <p class="sub">Сколько кофе и воды взять на нужное число чашек.</p>
+  <div class="grid">
+    <div class="card">
+      <div class="seg" id="ratio"><button data-r="15">Насыщенно 1:15</button><button data-r="16" class="on">Баланс 1:16</button><button data-r="17">Легко 1:17</button></div>
+      <div class="slider"><div><b>Чашек</b><span id="v-c">2</span></div><input type="range" min="1" max="6" value="2" id="s-c"></div>
+      <div class="calc-out"><div><small>Кофе</small><b id="o-g">—</b></div><div><small>Воды</small><b id="o-w">—</b></div><div><small>Помол</small><b id="o-grind" style="font-size:18px">средний</b></div><div><small>Вода</small><b style="font-size:18px">92–94 °C</b></div></div>
+    </div>
+    <div class="card">
+      <h3 style="margin-bottom:10px">Совет бариста</h3>
+      <p class="muted" id="tip"></p>
+      <button class="btn ghost" style="margin-top:18px" id="tip-next">Ещё совет</button>
+    </div>
+  </div>
+</div></section>
+
+<section id="brew"><div class="wrap">
+  <h2>Таймер пуровера</h2>
+  <p class="sub">Количество воды на каждом шаге считается по калькулятору выше.</p>
+  <div class="card timer">
+    <div class="ring">
+      <svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="44" fill="none" stroke="var(--line)" stroke-width="6"/><circle id="arc" cx="50" cy="50" r="44" fill="none" stroke="var(--accent)" stroke-width="6" stroke-linecap="round" stroke-dasharray="276.5" stroke-dashoffset="276.5"/></svg>
+      <div class="t"><div><b id="clock">0:00</b><span id="phase">готовы?</span></div></div>
+    </div>
+    <div class="steps-box">
+      <ul class="steps" id="steps"></ul>
+      <div class="actions"><button class="btn" id="go">Старт</button><button class="btn ghost" id="reset">Сброс</button></div>
+    </div>
+  </div>
+</div></section>
+
+<section id="roast"><div class="wrap">
+  <h2>Степени обжарки</h2>
+  <p class="sub">Чем дольше зерно в барабане, тем меньше в нём кислотности и больше горчинки.</p>
+  <div class="roast" id="roast-btns"></div>
+  <div class="card" id="roast-info"></div>
+</div></section>
+</main>
+
+<footer><div class="wrap foot"><span>© <span id="year"></span> Обжарочная мастерская «Зерно»</span><span>Жарим по вторникам и пятницам</span></div></footer>
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+  var root=document.documentElement,tb=document.getElementById('theme');
+  var sun='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>';
+  var moon='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>';
+  function setT(t){root.setAttribute('data-theme',t);tb.innerHTML=t==='dark'?sun:moon;try{localStorage.setItem('zerno-theme',t)}catch(e){}}
+  var sv=null;try{sv=localStorage.getItem('zerno-theme')}catch(e){}
+  setT(sv==='light'?'light':'dark');tb.onclick=function(){setT(root.getAttribute('data-theme')==='dark'?'light':'dark')};
+  function $(id){return document.getElementById(id)}
+  function toast(t){var el=$('toast');el.textContent=t;el.classList.add('show');clearTimeout(el._t);el._t=setTimeout(function(){el.classList.remove('show')},2400)}
+  $('year').textContent=new Date().getFullYear();
+  var wd=new Date().getDay(),since={0:2,1:3,2:0,3:1,4:2,5:0,6:1}[wd];$('days').textContent=['сегодня','1 день','2 дня','3 дня'][since];
+
+  /* ── Подбор ── */
+  var coffees=[
+    ['Эфиопия Иргачеффе','мытая',8,3,7,['бергамот','жасмин','лимон'],'990 ₽'],
+    ['Кения Ньери','мытая',9,6,6,['чёрная смородина','грейпфрут','томат'],'1150 ₽'],
+    ['Колумбия Уила','мытая',6,6,7,['красное яблоко','карамель','какао'],'890 ₽'],
+    ['Бразилия Серрадо','натуральная',3,7,7,['молочный шоколад','орех','печенье'],'790 ₽'],
+    ['Гватемала Антигуа','мытая',5,7,6,['тёмный шоколад','специи','апельсин'],'920 ₽'],
+    ['Индонезия Суматра','влажная очистка',2,9,4,['кедр','табак','какао'],'960 ₽']];
+  var cart=0;
+  function pick(){var a=+$('s-a').value,b=+$('s-b').value,s=+$('s-s').value;$('v-a').textContent=a;$('v-b').textContent=b;$('v-s').textContent=s;
+    var best=null,bd=1e9;coffees.forEach(function(c){var d=Math.pow(c[2]-a,2)+Math.pow(c[3]-b,2)+Math.pow(c[4]-s,2);if(d<bd){bd=d;best=c}});
+    var pct=Math.round(100-Math.sqrt(bd)/Math.sqrt(243)*100);
+    $('match').innerHTML='<span class="tag">Подходит на '+pct+'%</span><h3>'+best[0]+'</h3><span class="muted">Обработка: '+best[1]+'</span><div class="notes">'+best[5].map(function(n){return '<span>'+n+'</span>'}).join('')+'</div>'+
+      '<div class="meter"><span>Кислотность</span><i><b style="width:'+best[2]*10+'%"></b></i><span>Плотность</span><i><b style="width:'+best[3]*10+'%"></b></i><span>Сладость</span><i><b style="width:'+best[4]*10+'%"></b></i></div>'+
+      '<div class="price"><b>'+best[6]+' <span class="pct">/ 250 г</span></b><button class="btn" id="buy">В корзину</button></div>';
+    $('buy').onclick=function(){cart++;$('cart-n').textContent=cart;$('cart-n').classList.add('on');toast(best[0]+' — в корзине')}}
+  ['s-a','s-b','s-s'].forEach(function(id){$(id).addEventListener('input',pick)});pick();
+  $('cart').onclick=function(){toast(cart?'В корзине: '+cart+' шт. Оформление скоро откроется':'Корзина пока пуста')};
+
+  /* ── Калькулятор ── */
+  var ratio=16,grams=0,water=0;
+  function calc(){var c=+$('s-c').value;$('v-c').textContent=c;water=c*200;grams=Math.round(water/ratio*10)/10;
+    $('o-g').textContent=grams+' г';$('o-w').textContent=water+' мл';$('o-grind').textContent=ratio===15?'чуть мельче':ratio===17?'чуть крупнее':'средний';buildSteps()}
+  [].forEach.call($('ratio').children,function(b){b.onclick=function(){[].forEach.call($('ratio').children,function(x){x.classList.remove('on')});b.classList.add('on');ratio=+b.dataset.r;calc()}});
+  $('s-c').addEventListener('input',calc);
+  var tips=['Прогрейте воронку и чашку горячей водой и слейте её — кофе не остынет раньше времени.','Мелите зерно прямо перед завариванием: молотый кофе теряет аромат за 15 минут.','Если кофе горчит — сделайте помол крупнее. Если кислит — мельче.','Не берите кипяток: при 100 °C кофе получается резким. Дайте чайнику постоять 30 секунд.','Хранить зерно лучше в закрытой банке в шкафу, а не в холодильнике.','Лучший вкус у зерна — с 5-го по 30-й день после обжарки.'],ti=Math.floor(Math.random()*tips.length);
+  function tip(){$('tip').textContent=tips[ti%tips.length];ti++}tip();$('tip-next').onclick=tip;
+
+  /* ── Таймер ── */
+  var plan=[],total=195,t=0,run=null,L=276.5;
+  function buildSteps(){var w=water;plan=[['Цветение',0,45,Math.round(grams*2)],['Первый пролив',45,75,Math.round(w*.5)],['Второй пролив',75,105,Math.round(w*.75)],['Финальный пролив',105,135,w],['Стекание',135,195,w]];
+    $('steps').innerHTML=plan.map(function(p){return '<li><span>'+p[0]+'</span><span>'+(p[0]==='Стекание'?'ждём':'до '+p[3]+' г')+'</span></li>'}).join('');paint()}
+  function fmt(s){return Math.floor(s/60)+':'+('0'+s%60).slice(-2)}
+  function paint(){$('clock').textContent=fmt(t);$('arc').setAttribute('stroke-dashoffset',L*(1-t/total));
+    var cur=-1;plan.forEach(function(p,i){if(t>=p[1]&&t<p[2])cur=i});
+    [].forEach.call($('steps').children,function(li,i){li.classList.toggle('on',i===cur&&(run||t>0));li.classList.toggle('done',t>=plan[i][2])});
+    $('phase').textContent=t>=total?'готово!':cur>=0&&(run||t>0)?plan[cur][0].toLowerCase():'готовы?'}
+  $('go').onclick=function(){if(run){clearInterval(run);run=null;this.textContent='Продолжить';return}
+    if(t>=total)t=0;this.textContent='Пауза';var self=this;var last=-1;
+    run=setInterval(function(){t++;var cur=-1;plan.forEach(function(p,i){if(t===p[1])cur=i});if(cur>0&&cur!==last){last=cur;toast(plan[cur][0]+(plan[cur][0]==='Стекание'?'':' — лейте до '+plan[cur][3]+' г'))}
+      if(t>=total){clearInterval(run);run=null;self.textContent='Старт';toast('Кофе готов. Приятного!')}paint()},1000);paint()};
+  $('reset').onclick=function(){clearInterval(run);run=null;t=0;$('go').textContent='Старт';paint()};
+  calc();
+
+  /* ── Обжарка ── */
+  var roasts=[['Светлая','#b98654','196–205 °C','Яркая кислотность, цветы и ягоды. Лучше всего раскрывается в фильтре и пуровере.','фильтр, аэропресс'],
+    ['Средняя','#8a5a33','210–219 °C','Баланс сладости и кислотности, карамель и орех. Подходит почти для всего.','пуровер, турка, капельная кофеварка'],
+    ['Средне-тёмная','#5c3a20','222–230 °C','Плотное тело, шоколад и специи, мягкая кислотность.','эспрессо, мока'],
+    ['Тёмная','#2e1d11','235–245 °C','Горчинка, дымные ноты, почти нет кислотности. Хорошо дружит с молоком.','эспрессо, капучино']];
+  roasts.forEach(function(r,i){var b=document.createElement('button');b.innerHTML='<i style="background:'+r[1]+'"></i>'+r[0];b.onclick=function(){showR(i)};$('roast-btns').appendChild(b)});
+  function showR(i){var r=roasts[i];[].forEach.call($('roast-btns').children,function(b,j){b.classList.toggle('on',i===j)});
+    $('roast-info').innerHTML='<h3 style="margin-bottom:6px">'+r[0]+' обжарка</h3><p class="muted">'+r[3]+'</p><div class="calc-out" style="margin-top:16px"><div><small>Температура зерна в конце</small><b style="font-size:20px">'+r[2]+'</b></div><div><small>Как заваривать</small><b style="font-size:18px">'+r[4]+'</b></div></div>'}
+  showR(1);
+})();
+</script>
+</body>
+</html>
