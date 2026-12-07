@@ -3914,10 +3914,12 @@ backup_db() {
     local dest="$1"
     local tmp
     tmp=$(mktemp "${dest}.XXXXXXXX") || return 1
+    # A backup can inherit WAL mode. Normalize the private copy before checking
+    # or moving it so it is self-contained and leaves no WAL/SHM sidecars.
     if sqlite3 -readonly -bail -cmd '.timeout 10000' "$XUIDB" ".backup '$tmp'" &&
-       [[ "$(sqlite3 -readonly -bail "$tmp" 'PRAGMA integrity_check;')" == ok ]] &&
+       [[ "$(sqlite3 -bail "$tmp" 'PRAGMA journal_mode=DELETE; PRAGMA integrity_check;')" == $'delete\nok' ]] &&
        mv -fT -- "$tmp" "$dest"; then return 0; fi
-    rm -f -- "$tmp"
+    rm -f -- "$tmp" "$tmp-wal" "$tmp-shm" "$tmp-journal"
     return 1
 }
 
@@ -4005,21 +4007,42 @@ finish_change() {
         exit 0
     fi
     if [[ -n ${release_stage:-} ]]; then rm -rf -- "$release_stage"; fi
-    rm -rf -- "$change_dir/files"
-    rm -f -- "$change_dir/no-data"
-    if [[ -d "$change_dir/old-data" ]]; then
-        msg_inf "Данные прежней установки сохранены: $change_dir" "Previous installation data retained: $change_dir"
-    elif [[ -f "$change_dir/db" ]]; then
-        if retain_change_db "$change_dir/db"; then
-            rmdir "$change_dir" || :
-        else
-            msg_wrn "Копия базы оставлена в $change_dir" "Database backup kept in $change_dir"
-        fi
-    else
-        rmdir "$change_dir" || :
+    if ! cleanup_change_snapshot; then
+        msg_wrn "Временный снимок сохранён: $change_dir. Проверьте содержимое и права." \
+                "Temporary snapshot retained: $change_dir. Check its contents and permissions."
     fi
     exit 0
 }
+
+cleanup_change_snapshot() (
+    local prefix=/root/xpro-change. suffix entry
+    suffix=${change_dir#"$prefix"}
+    [[ $change_dir == "$prefix"* && $suffix =~ ^[[:alnum:]]{8}$ &&
+       -d $change_dir && ! -L $change_dir &&
+       "$(realpath -e -- "$change_dir")" == "$change_dir" &&
+       "$(stat -c '%u:%a' -- "$change_dir")" == 0:700 ]] || return 1
+
+    shopt -s dotglob nullglob
+    for entry in "$change_dir"/*; do
+        [[ ! -L $entry ]] || return 1
+        case ${entry##*/} in
+            files|old-data) [[ -d $entry ]] || return 1 ;;
+            db|no-data) [[ -f $entry ]] || return 1 ;;
+            *) return 1 ;;
+        esac
+    done
+
+    if [[ ! -d $change_dir/old-data && -f $change_dir/db ]]; then
+        retain_change_db "$change_dir/db" || return 1
+    fi
+    rm -rf --one-file-system -- "$change_dir/files" &&
+        rm -f -- "$change_dir/no-data" || return 1
+    if [[ -d $change_dir/old-data ]]; then
+        msg_inf "Данные прежней установки сохранены: $change_dir" "Previous installation data retained: $change_dir"
+    else
+        rmdir -- "$change_dir"
+    fi
+)
 
 retain_change_db() {
     local dest=/root/.xpro-rollback
