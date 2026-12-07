@@ -12,21 +12,25 @@ xpro развёртывает, защищает и помогает обслуж
 
 ## ⚡ Быстрый старт
 
-Скачай стабильный `xpro.sh` из [Assets релиза v1.7.0](https://github.com/sheijuro/xpro-deploy/releases/tag/v1.7.0). В архиве исходников этого тега лежит скрипт 1.6.0.
+**Актуальная версия из репозитория**
 
 ```bash
-curl -4fL --proto '=https' --proto-redir '=https' \
-  -o xpro.sh https://github.com/sheijuro/xpro-deploy/releases/download/v1.7.0/xpro.sh
+wget -4 -O xpro.sh https://raw.githubusercontent.com/sheijuro/xpro-deploy/main/xpro.sh && sudo bash xpro.sh
 ```
 
-Просмотри файл перед запуском. Установка требует root и меняет Nginx, правила UFW и системные настройки. Для действующего сервера сначала сделай снимок VPS.
+**Последний опубликованный релиз**
 
 ```bash
-less xpro.sh
-bash -n xpro.sh && sudo bash xpro.sh
+wget -4 -O xpro.sh https://github.com/sheijuro/xpro-deploy/releases/latest/download/xpro.sh && sudo bash xpro.sh
 ```
 
-Выбери язык, затем `[1]` для чистой установки. Чтобы снова открыть меню, выполни `sudo xpro`.
+**Запуск меню после установки**
+
+```bash
+xpro
+```
+
+> Перед запуском ознакомься со скачанным скриптом. Установка меняет системные настройки.
 
 ## ✨ Основные возможности
 

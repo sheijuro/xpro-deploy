@@ -12,21 +12,25 @@ xpro deploys, secures, and helps you operate a self-hosted VPN and proxy stack o
 
 ## ⚡ Quick start
 
-Download the stable `xpro.sh` from the [v1.7.0 release Assets](https://github.com/sheijuro/xpro-deploy/releases/tag/v1.7.0). The generated source archive for that tag contains the 1.6.0 script.
+**Current version from the repository**
 
 ```bash
-curl -4fL --proto '=https' --proto-redir '=https' \
-  -o xpro.sh https://github.com/sheijuro/xpro-deploy/releases/download/v1.7.0/xpro.sh
+wget -4 -O xpro.sh https://raw.githubusercontent.com/sheijuro/xpro-deploy/main/xpro.sh && sudo bash xpro.sh
 ```
 
-Review the file before running it. Installation requires root and changes Nginx, UFW rules, and system settings. Take a VPS snapshot first if the server is already in use.
+**Latest published release**
 
 ```bash
-less xpro.sh
-bash -n xpro.sh && sudo bash xpro.sh
+wget -4 -O xpro.sh https://github.com/sheijuro/xpro-deploy/releases/latest/download/xpro.sh && sudo bash xpro.sh
 ```
 
-Choose a language, then select `[1]` for a fresh install. Run `sudo xpro` to reopen the menu.
+**Open the menu after installation**
+
+```bash
+xpro
+```
+
+> Review the downloaded script before running it. Installation changes system settings.
 
 ## ✨ Highlights
 
