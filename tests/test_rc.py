@@ -136,4 +136,3 @@ class Diagnostics(unittest.TestCase):
             counts=self.d.sockets(Path(folder),[])
             self.assertIsNone(counts['TCP'])
             self.assertIsNone(counts['UDP'])
-

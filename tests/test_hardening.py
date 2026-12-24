@@ -100,4 +100,3 @@ class Hardening(unittest.TestCase):
             diag.record_history(path,limit=16,samples=4,interval=0)
             self.assertEqual(path.stat().st_size,16)
             self.assertEqual(path.stat().st_mode & 0o777,0o600)
-

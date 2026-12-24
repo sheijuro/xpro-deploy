@@ -85,6 +85,11 @@ class Audit(unittest.TestCase):
                 self.assertFalse(routes())
                 db.execute('DELETE FROM inbounds')
                 self.assertFalse(routes())
+            db.execute('ALTER TABLE inbounds ADD COLUMN node_id INTEGER')
+            db.execute("INSERT INTO inbounds VALUES(1,'127.0.0.1',1,1234,?,42)",(json.dumps(obj),))
+            self.assertFalse(routes())
+            db.execute('UPDATE inbounds SET node_id=NULL')
+            self.assertTrue(routes())
             db.close()
 
     def test_diagnostics(self):
@@ -103,4 +108,3 @@ class Audit(unittest.TestCase):
                 counts = diag.sockets(root,[1])
                 self.assertEqual(counts['tcp_states'], {'ESTABLISHED':2})
                 self.assertEqual(counts['UDP'],2)
-

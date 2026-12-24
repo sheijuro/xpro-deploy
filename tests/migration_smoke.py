@@ -14,7 +14,10 @@ for prefix in ('/root/','/usr/local/lib/','/etc/'):
 socket_txn='nginx_socket_migrate() ('+fragment('nginx_socket_migrate() (','# Применение конфигурации')
 for prefix in ('/root/','/etc/nginx/'):
     socket_txn=socket_txn.replace(prefix,'$root'+prefix)
-policy='load_state() {'+fragment('load_state() {','# Пункты меню 2')
+policy="country_codes() {"+fragment('country_codes() {','\n}')+"\n}\n"
+if os.name=='nt':
+    policy=policy.replace('python3 - ', 'python - ')
+policy+='load_state() {'+fragment('load_state() {','# Пункты меню 2')
 policy=policy.replace("stat -c '%u:%a' -- \"$STATE_FILE\"","echo 0:600")
 guard='    case "$ADMIN_MODE" in'+fragment('    case "$ADMIN_MODE" in','    local main_locations=""')
 migrate='    if [[ -f "$site" ]] && grep'+fragment('    if [[ -f "$site" ]] && grep','    install -m 600 "$tmp/nginx"')
@@ -32,7 +35,7 @@ NGX_CONF=$root/guard
 MAIN_DOMAIN=main.example
 DASH_SOCKET=/run/xpro-nginx/gateway/http.sock
 DASH_PORT=63034
-systemctl() { case $1 in is-active|is-enabled) return 1;; *) return 0;; esac; }
+systemctl() { case $1 in is-active) return 3;; is-enabled) [[ -f "$root/etc/systemd/system/xpro-dashboard.service" ]] || { echo missing >> unexpected; return 4; }; echo disabled; return 1;; *) return 0;; esac; }
 logger() { :; }
 dash_scrub_summary() { :; }
 whitelist_list() { echo 192.0.2.10; }
@@ -78,6 +81,8 @@ done
 [[ ! -e "$DASH_ROOT/assets/app.js" ]] && grep -q '127.0.0.1:63034' "$sitepath" || exit 22
 simulate=success
 dash_upgrade && grep -q 'unix:/run/xpro-nginx/gateway/http.sock:/' "$sitepath" || exit 23
+rm -f -- "$root/etc/systemd/system/xpro-dashboard.service"
+dash_upgrade && [[ ! -e unexpected ]] || exit 28
 NGINX_RUNTIME_UNIT=$root/etc/systemd/system/runtime.conf
 legacy=/var/lib/xpro-gateway/http.sock
 printf 'listen unix:%s;\n' "$legacy" > "$DASH_NGINX_CONF"
@@ -112,4 +117,3 @@ with tempfile.TemporaryDirectory() as work:
     bash=os.environ.get('BASH_EXE','bash')
     subprocess.run([bash,'--noprofile','--norc','-s'],cwd=work,
         input=(txn+socket_txn+policy+'\nguard() {\n'+guard+'\n}\nmigrate() {\n'+migrate+'\n}\n'+test).encode(),check=True)
-

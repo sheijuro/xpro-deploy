@@ -30,4 +30,3 @@ for net, sec in [('tcp','tls'),('tcp','reality'),('ws','none'),('grpc','none'),
         changed = jq.compile(modify,args={'old':obj}).input_value({'network':'xhttp','xhttpSettings':{'host':'new'}}).first()
         assert changed['xhttpSettings']=={'host':'new','path':'/route'}
     print(net,sec,'OK')
-

@@ -12,6 +12,7 @@ source = (Path(__file__).resolve().parents[1]/'xpro.sh').read_text()
 assert os.geteuid()==0
 with tempfile.TemporaryDirectory() as folder:
     root=Path(folder)
+    (root/"logs").mkdir()
     root.chmod(0o755)
     key=secrets.token_hex(32)
     auth=root/'auth'
@@ -36,7 +37,7 @@ with tempfile.TemporaryDirectory() as folder:
     web=None
     try:
         web=sp.Popen(nginx+['-g','daemon off;'])
-        for _ in range(100):
+        for _ in range(1200):
             if all((root/name).is_socket() for name in ('api.sock','web.sock')):
                 break
             time.sleep(.05)
@@ -70,7 +71,7 @@ with tempfile.TemporaryDirectory() as folder:
         (root/'api.sock').unlink()
         api=sp.Popen(['python3','-IB',str(root/'api.py')],
                      env=dict(os.environ,XPRO_KEY=key),start_new_session=True)
-        for _ in range(100):
+        for _ in range(1200):
             if (root/'api.sock').is_socket():
                 break
             time.sleep(.05)

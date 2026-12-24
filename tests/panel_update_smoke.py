@@ -49,7 +49,7 @@ def run():
         return source[source.index(start):source.index(end, source.index(start))]
 
     functions = (region('install_panel() {', '# set_setting KEY') +
-                 region('update_panel() (', 'action_updates() {'))
+                 region('local_inbound_scope() {', 'action_updates() {'))
     for prefix in ('/root/', '/etc/', '/usr/local/', '/usr/bin/'):
         functions = functions.replace(prefix, '$root' + prefix)
     # The fixture runs as an ordinary user and NTFS does not emulate Unix modes.

@@ -100,4 +100,3 @@ with sync_playwright() as pw:
         print(width,calls)
         page.close()
     browser.close()
-

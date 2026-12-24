@@ -103,7 +103,7 @@ done
 grep -qx 1 root/.xpro-rollback/last.sqlite && grep -qx keep root/user-backup || exit 25
 if compgen -G 'root/xpro-change.*' >/dev/null; then exit 26; fi
 # Exercise actual menu functions with simulated service and diagnostics commands.
-XPRO_VERSION=1.7.0
+XPRO_VERSION=1.7.2
 clear(){ :; }
 box_border(){ printf '%s═%s\n' "$1" "$2"; }
 box_line(){ echo "$1"; }
@@ -144,4 +144,3 @@ echo 'CLI, bilingual status navigation, access, LLMNR rollback and snapshot rota
 with tempfile.TemporaryDirectory() as folder:
     subprocess.run([os.environ.get('BASH_EXE','bash'),'--noprofile','--norc','-s'],
                    cwd=folder,input=(functions+test).encode(),check=True)
-
