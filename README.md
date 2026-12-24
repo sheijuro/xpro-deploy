@@ -18,45 +18,46 @@
 > [!IMPORTANT]
 > Используй выделенную VPS с рабочим SSH по IPv4. Установка меняет настройки сети и **отключает IPv6 на сервере**. Подготовь [домены и порты](#requirements) и сохрани снимок VPS.
 
-**1. Скачай скрипт из одного источника.** Каждая команда записывает файл `xpro.sh` в текущую папку.
+**Выбери один вариант установки.** Если ты уже под `root`, опусти `sudo`.
 
-**Последний опубликованный релиз** · рекомендуется для новой установки
+**Последний опубликованный релиз · рекомендуется**
 
 ```bash
-wget -4 -O xpro.sh https://github.com/sheijuro/xpro-deploy/releases/latest/download/xpro.sh
+wget -4 -O xpro.sh https://github.com/sheijuro/xpro-deploy/releases/latest/download/xpro.sh && bash -n xpro.sh && sudo bash xpro.sh
 ```
+
+**Актуальная версия из репозитория · Main**
+
+```bash
+wget -4 -O xpro.sh https://raw.githubusercontent.com/sheijuro/xpro-deploy/main/xpro.sh && bash -n xpro.sh && sudo bash xpro.sh
+```
+
+Перед запуском желательно прочитать скрипт. `bash -n` проверяет только синтаксис. Обе команды перезаписывают локальный файл `xpro.sh`.
 
 <details>
-<summary>Другие варианты · v1.7.1, main или curl</summary>
+<summary>Предварительный просмотр, curl и конкретный релиз</summary>
 
-**Стабильная версия v1.7.1** · для установки именно этой версии
+Чтобы сначала изучить файл, скачай его отдельно. Нажми `q` для выхода из просмотра.
 
 ```bash
-wget -4 -O xpro.sh https://github.com/sheijuro/xpro-deploy/releases/download/v1.7.1/xpro.sh
+curl -4fsSL https://github.com/sheijuro/xpro-deploy/releases/latest/download/xpro.sh -o xpro.sh && less xpro.sh
 ```
 
-**Ветка main** · содержимое может отличаться от релиза
+Для версии **v1.7.1** используй вместо этого
 
 ```bash
-wget -4 -O xpro.sh https://raw.githubusercontent.com/sheijuro/xpro-deploy/main/xpro.sh
+wget -4 -O xpro.sh https://github.com/sheijuro/xpro-deploy/releases/download/v1.7.1/xpro.sh && less xpro.sh
 ```
 
-**Через curl** · последний опубликованный релиз
+После успешной загрузки и просмотра запусти
 
 ```bash
-curl -4fsSL https://github.com/sheijuro/xpro-deploy/releases/latest/download/xpro.sh -o xpro.sh
+bash -n xpro.sh && sudo bash xpro.sh
 ```
 
 </details>
 
-**2. Изучи файл, проверь синтаксис и запусти скрипт.** Продолжай только после успешной загрузки и проверки. Если ты уже работаешь под `root`, опусти `sudo`.
-
-```bash
-less xpro.sh
-bash -n xpro.sh && sudo bash xpro.sh
-```
-
-**3. На новой VPS** выбери язык, затем **[1] 🚀 Установить 3x-ui с нуля (Nginx, SSL, UFW, БД)**. Следуй подсказкам и сохрани выданные пароли. После установки открывай меню командой
+**На новой VPS** выбери язык, затем **[1] 🚀 Установить 3x-ui с нуля (Nginx, SSL, UFW, БД)**. Следуй подсказкам и сохрани выданные пароли. После установки открывай меню командой
 
 ```bash
 xpro
@@ -147,7 +148,14 @@ flowchart TD
 
 ## 🔄 Обновление
 
-**xpro** · Пункт **[5] → [1]** проверяет ветку `main`. Чтобы установить конкретный релиз, скачай и запусти его скрипт по инструкции выше. При отличиях в файле той же версии подтверди замену команды `xpro`.
+**xpro** · В **[5] → [1]** выбери источник для этой проверки.
+
+- **[1] Latest Release** · Enter выбирает последний стабильный выпуск. Проверяются размер и SHA-256 файла из Assets.
+- **[2] Main** · код из основной ветки. Проверяются размер и идентификатор Git blob.
+
+Перед заменой xpro проверяет синтаксис Bash и показывает SHA-256. Файл той же версии с другим содержимым может заменить локальные исправления. Предыдущая команда сохраняется в `/usr/local/bin/xpro.bak`.
+
+Если установленная версия выше опубликованной, выбери **Latest Release** и введи `yes` для перехода на стабильную версию. При несовместимом состоянии или ошибке резервирования замена отменяется. Путь к копии в `/root/xpro-downgrade.*` появится в терминале. Версия панели при этом не меняется.
 
 **3x-ui и Xray** · Пункт **[5] → [3]** устанавливает связку **3x-ui v3.13.0 + Xray-core v26.12.22**. Запланируй перерыв в работе VPN на время обновления панели.
 
