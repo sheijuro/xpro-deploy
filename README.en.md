@@ -1,57 +1,180 @@
-# Xpro 1.7.1 · Reliability Update
+# 🚀 xpro — Secure VPN Deploy
+
+**Your server. Your infrastructure. Your rules.**
 
 [Русский](README.md) · **English**
 
-![Xpro](https://img.shields.io/badge/Xpro-1.7.1-2563eb) ![3x-ui](https://img.shields.io/badge/3x--ui-3.13.0-0d766e) ![Xray](https://img.shields.io/badge/Xray-26.12.22-334155) [![GPL](https://img.shields.io/badge/license-GPL--3.0-555)](LICENSE)
+[![xpro v1.7.1](https://img.shields.io/badge/xpro-v1.7.1-238636?style=flat-square&logo=github)](https://github.com/sheijuro/xpro-deploy/releases/tag/v1.7.1)
+[![Debian 12 / 13](https://img.shields.io/badge/Debian-12%20%7C%2013-A81D33?style=flat-square&logo=debian)](https://www.debian.org/releases/)
+[![Ubuntu LTS](https://img.shields.io/badge/Ubuntu-LTS-E95420?style=flat-square&logo=ubuntu&logoColor=white)](https://ubuntu.com/server)
+[![3x-ui v3.13.0](https://img.shields.io/badge/3x--ui-v3.13.0-0969DA?style=flat-square)](https://github.com/MHSanaei/3x-ui/releases/tag/v3.13.0)
+[![Xray-core v26.12.22](https://img.shields.io/badge/Xray--core-v26.12.22-7253B6?style=flat-square)](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22)
+[![GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-475569?style=flat-square)](LICENSE)
 
-Xpro installs and maintains 3x-ui, Xray and Nginx through a bilingual Bash menu. Use the CLI to manage connections, users, certificates, admin access and service diagnostics.
+**xpro** deploys 3x-ui and Xray behind Nginx on Debian and Ubuntu. From one SSH menu you can add a connection, give a client a subscription, restrict panel access and check server health.
 
-## Requirements
+## ⚡ Quick start
 
-- Dedicated VPS running Debian 12/13 or Ubuntu 22.04/24.04/26.04, systemd, root and interactive IPv4 SSH. Installation disables host IPv6. Prepare a VPS snapshot and provider console access first.
-- Main and fallback domains with A records pointing to the VPS. Additional SNI routes need their own names. Allow inbound TCP 443 and TCP 80 during HTTP-01. Check UFW rule order and the upstream firewall.
-- SQLite is required. PostgreSQL installations and management of remote nodes through Xpro are unsupported.
+> [!IMPORTANT]
+> Use a dedicated VPS with working IPv4 SSH. Installation changes network settings and **disables IPv6 on the host**. Prepare your [domains and ports](#requirements) and take a VPS snapshot.
 
-## Install and update
+**1. Choose one download source.** Each command writes `xpro.sh` to the current directory.
 
-Download the file from the intended revision of the [repository](https://github.com/sheijuro/xpro-deploy). Review its version and contents before use. For manual installation run the local file.
+**Latest published release** · recommended for new installations
 
 ```bash
-grep '^XPRO_VERSION=' ./xpro.sh
-bash -n ./xpro.sh && sudo bash ./xpro.sh
-sudo xpro
+wget -4 -O xpro.sh https://github.com/sheijuro/xpro-deploy/releases/latest/download/xpro.sh
 ```
 
-On a fresh VPS select [1]. On an existing installation run the file and confirm replacement if a same-version copy differs. Compare with `sudo cmp ./xpro.sh /usr/local/bin/xpro`. A clean reinstall removes the database.
+<details>
+<summary>Other options · v1.7.1, main or curl</summary>
 
-[5] → [1] checks main, which may differ from the local file. [5] → [3] installs the pinned [3x-ui v3.13.0](https://github.com/MHSanaei/3x-ui/releases/tag/v3.13.0) and [Xray-core v26.12.22](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22) pair. Size, SHA-256, archive structure, architecture and versions are checked. Schedule VPN downtime.
+**Stable v1.7.1** · to install this exact release
 
-## Routing
+```bash
+wget -4 -O xpro.sh https://github.com/sheijuro/xpro-deploy/releases/download/v1.7.1/xpro.sh
+```
 
-Nginx stream reads SNI on TCP 443 and passes the client address via PROXY protocol. Dedicated SNI routes go to Xray. For the main domain Nginx terminates TLS and separates panel, subscriptions, Dashboard and transport paths. Other requests reach the decoy site.
+**Main branch** · contents may differ from the release
 
-| Protocol | Transport | Security |
-|---|---|---|
-| VLESS, Trojan | TCP, gRPC, XHTTP | REALITY · Xray |
-| VLESS, Trojan | TCP | TLS · Xray |
-| VLESS, Trojan, Shadowsocks 2022 | WebSocket, gRPC, XHTTP | TLS · Nginx |
+```bash
+wget -4 -O xpro.sh https://raw.githubusercontent.com/sheijuro/xpro-deploy/main/xpro.sh
+```
 
-Update REALITY clients that lack X25519MLKEM768. Refresh subscriptions after transport changes. The panel generates Trojan and Shadowsocks JSON and migrates multiplex and XHTTP settings. With custom Hosts, verify public address, SNI, port 443 and ALPN.
+**Using curl** · latest published release
 
-## Access and Fail2ban
+```bash
+curl -4fsSL https://github.com/sheijuro/xpro-deploy/releases/latest/download/xpro.sh -o xpro.sh
+```
 
-[3] → [11] restricts the panel and Dashboard. Standard removes the IP filter. GeoIP allows selected countries (e.g. `RU, KZ`) and trusted addresses. Legacy settings default to RU. Whitelist only accepts explicit IPv4 addresses and CIDRs. Local only requires an [SSH tunnel](docs/OPERATIONS.md). Keep a second session open. SSH and browser addresses can differ. Subscription and VPN routes remain separate.
+</details>
 
-The admin list does not change Fail2ban exclusions. [3] → [10] manages Dashboard. It has a separate login, expiring sessions, charts, ban lists and unban controls. Save newly displayed terminal passwords in a password manager.
+**2. Review the file, check its syntax and run the script.** Proceed only if the download and syntax check succeed. Omit `sudo` if you are already logged in as `root`.
 
-## Backups and diagnostics
+```bash
+less xpro.sh
+bash -n xpro.sh && sudo bash xpro.sh
+```
 
-Snapshot the server before updates. Use SQLite .backup to include the WAL and check `PRAGMA integrity_check`. The most recent retained copy may be at `/root/.xpro-rollback/last.sqlite`. Stop x-ui before restoring and match the database to the panel version, configuration and certificates.
+**3. On a fresh VPS**, choose your language, then **[1] 🚀 Install 3x-ui from scratch (Nginx, SSL, UFW, DB)**. Follow the prompts and save the generated passwords. After installation, reopen the menu with
 
-- Lock busy — inspect `sudo lslocks`. Do not unlink the lock.
-- Access failure — check DNS, SNI, access mode, `sudo nginx -t` and [4] Service status.
-- Download failure — check connectivity, GitHub availability and disk space. Keep SHA-256 checks enabled.
+```bash
+xpro
+```
 
-[Operations](docs/OPERATIONS.md) · [Tests](docs/SERVER_TEST.md) · [Audit](docs/AUDIT.md) · [Changes](CHANGELOG.md) · [Security](SECURITY.md)
+## ✨ Highlights
 
-[sheijuro/xpro-deploy](https://github.com/sheijuro/xpro-deploy) · [GPL-3.0](LICENSE) · [DB-IP Country Lite](https://db-ip.com/db/download/ip-to-country-lite) (CC BY 4.0) · [Apache ECharts](https://echarts.apache.org/)
+- 🚀 **Guided setup.** Choose domains and connection types. xpro installs dependencies, configures the panel and creates Nginx routes.
+- 🌐 **One entry point on TCP 443.** VPN, panel, subscriptions and decoy sites share a port. Nginx routes requests by hostname and path.
+- 👥 **Connections and clients.** Add and edit connections, manage users and retrieve subscription links from the terminal.
+- 🔐 **Certificates and sites.** Issue Let’s Encrypt certificates with automatic renewal through Certbot and choose decoy sites for your domains.
+- 🛡️ **Access and bans.** Restrict panel access with GeoIP and an allowlist, and track Fail2ban bans.
+- 🩺 **Diagnostics and recovery.** Check service health and Xray memory history. Before panel changes, xpro creates a WAL-aware SQLite backup.
+
+## 🔌 Supported protocols
+
+| Protocol | Transport | Security | Route |
+|---|---|---|---|
+| VLESS, Trojan | TCP, gRPC, XHTTP | REALITY | Dedicated SNI → Xray |
+| VLESS, Trojan | TCP | TLS | Dedicated domain and certificate → Xray |
+| VLESS, Trojan, Shadowsocks 2022 | WebSocket, gRPC, XHTTP | TLS | Main domain → Nginx → Xray |
+
+> [!TIP]
+> REALITY requires a client that supports **X25519MLKEM768**. Upgrade incompatible clients and refresh the subscription after changing transport.
+
+## 🛡️ Security
+
+- **UFW** keeps existing rules. xpro checks SSH ports before enabling the firewall. Check rule order and the provider firewall as well.
+- **Fail2ban** protects SSH and HTTP on port 80. The xpro jails exclude VPN traffic on 443.
+- **Nginx** passes the client address via PROXY protocol. The panel and subscription service listen on loopback. Dashboard and its API use separate Unix sockets.
+- **SHA-256** checks cover the 3x-ui archive and ECharts library. Panel installation also checks archive size, architecture and binary versions.
+
+## 🌍 GeoIP and whitelist
+
+**[3] Server settings → [11] GeoIP and whitelist**
+
+| Mode | Who can reach the panel and Dashboard |
+|---|---|
+| **Standard** | Any IP. Authentication is still required. |
+| **GeoIP + Whitelist** | Selected countries, trusted networks, localhost and the server’s own addresses. |
+| **Whitelist only** | Only explicitly listed IPv4 addresses and CIDR networks. |
+| **Local only** | Only through an [SSH tunnel](docs/OPERATIONS.md) to the local Unix socket. |
+
+Enter one or more countries, for example `RU, KZ`. Older installations without a list default to `RU`. Keep a second SSH session open until you verify browser access.
+
+**These restrictions do not apply to VPN traffic or subscriptions.** The admin allowlist and Fail2ban exclusions are independent.
+
+## 📊 Fail2ban Dashboard
+
+**[3] → [10]** · A dark OLED interface with a RU/EN switch and separate login. Charts show ban history over 24 hours, 7 days or 30 days and the breakdown by jail. Search active bans by IP and confirm an unban.
+
+## 🩺 Xray diagnostics
+
+**[4] Service status** shows the state of Nginx, 3x-ui and Fail2ban. Open **[4] → [2]** to inspect Xray memory usage and network sockets, record samples in the terminal, review history and export an anonymized JSON snapshot.
+
+## 🏗️ Architecture
+
+```mermaid
+flowchart TD
+    C["Client"] -->|TCP 443| S{"Nginx Stream · SNI"}
+    S -->|REALITY / TCP TLS| X["Xray"]
+    S -->|PROXY protocol| H["Nginx HTTPS · 7443"]
+    H -->|WebSocket / gRPC / XHTTP| X
+    H --> P["3x-ui panel"]
+    H --> U["Subscriptions and JSON"]
+    H -->|Unix socket| D["Fail2ban Dashboard"]
+    H --> W["Decoy sites"]
+    X -.->|REALITY target| T["Nginx HTTPS · 9443"]
+    T --> W
+    classDef router fill:#143353,stroke:#539bf5,color:#fff
+    classDef service fill:#124637,stroke:#3fb950,color:#fff
+    class S,H,T router
+    class X,P,U,D,W service
+```
+
+<a id="requirements"></a>
+
+## 🖥️ System requirements
+
+| OS | Supported versions |
+|---|---|
+| Debian | 12 · 13 |
+| Ubuntu LTS | 22.04 · 24.04 · 26.04 |
+
+- **Server** — dedicated VPS with systemd, public IPv4, interactive SSH and root access. xpro uses SQLite. Installation disables IPv6 across the host.
+- **DNS** — main and fallback domains with A records pointing to the server IPv4 address. Prepare additional names for dedicated SNI routes.
+- **Ports** — keep SSH accessible, reserve TCP 443 for Nginx and allow inbound TCP 80 during HTTP-01 certificate issuance and renewal.
+
+## 🔄 Updates
+
+**xpro** · **[5] → [1]** checks the `main` branch. For a specific release, download and run that release’s script as shown above. If a same-version file differs, confirm replacement of the `xpro` command.
+
+**3x-ui and Xray** · **[5] → [3]** installs **3x-ui v3.13.0 + Xray-core v26.12.22**. Plan for VPN downtime during the panel update.
+
+> [!WARNING]
+> A clean reinstall deletes the existing database, including clients and connections. Before updating, take a VPS snapshot and [back up SQLite](docs/OPERATIONS.md).
+
+## 🧪 Testing
+
+| v1.7.1 check | Result |
+|---|---|
+| Python unittest · Debian 12 | **21/21** |
+| Xray `run -test` | **17/17** configurations |
+| Component checks in QEMU | **5/5** Debian and Ubuntu environments |
+
+Xray configuration checks do not establish client VPN sessions. Coverage varies by OS. See the [test matrix](docs/SERVER_TEST.md) for details.
+
+## 📚 Documentation
+
+- [Operations and recovery](docs/OPERATIONS.md) · [Audit](docs/AUDIT.md) · [Server tests](docs/SERVER_TEST.md)
+- [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+
+## ❤️ Built with
+
+[3x-ui](https://github.com/MHSanaei/3x-ui) · [Xray-core](https://github.com/XTLS/Xray-core) · [Nginx](https://nginx.org/) · [SQLite](https://sqlite.org/) · [Fail2ban](https://github.com/fail2ban/fail2ban) · [Certbot](https://certbot.eff.org/) · [Let’s Encrypt](https://letsencrypt.org/) · [Apache ECharts](https://echarts.apache.org/) · [DB-IP Country Lite](https://db-ip.com/db/download/ip-to-country-lite) (CC BY 4.0)
+
+## 📄 License
+
+[GNU General Public License v3.0](LICENSE)
+
+If xpro has been useful, [give the project a star on GitHub ⭐](https://github.com/sheijuro/xpro-deploy).
