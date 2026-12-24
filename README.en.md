@@ -4,7 +4,7 @@
 
 [Русский](README.md) · **English**
 
-[![xpro v1.7.1](https://img.shields.io/badge/xpro-v1.7.1-238636?style=flat-square&logo=github)](https://github.com/sheijuro/xpro-deploy/releases/tag/v1.7.1)
+[![xpro v1.7.2](https://img.shields.io/badge/xpro-v1.7.2-238636?style=flat-square&logo=github)](https://github.com/sheijuro/xpro-deploy/releases/tag/v1.7.2)
 [![Debian 12 / 13](https://img.shields.io/badge/Debian-12%20%7C%2013-A81D33?style=flat-square&logo=debian)](https://www.debian.org/releases/)
 [![Ubuntu LTS](https://img.shields.io/badge/Ubuntu-LTS-E95420?style=flat-square&logo=ubuntu&logoColor=white)](https://ubuntu.com/server)
 [![3x-ui v3.13.0](https://img.shields.io/badge/3x--ui-v3.13.0-0969DA?style=flat-square)](https://github.com/MHSanaei/3x-ui/releases/tag/v3.13.0)
@@ -43,10 +43,10 @@ To inspect the script first, download it separately. Press `q` to leave the view
 curl -4fsSL https://github.com/sheijuro/xpro-deploy/releases/latest/download/xpro.sh -o xpro.sh && less xpro.sh
 ```
 
-For **v1.7.1**, use this download instead
+For **v1.7.2**, use this download instead
 
 ```bash
-wget -4 -O xpro.sh https://github.com/sheijuro/xpro-deploy/releases/download/v1.7.1/xpro.sh && less xpro.sh
+wget -4 -O xpro.sh https://github.com/sheijuro/xpro-deploy/releases/download/v1.7.2/xpro.sh && less xpro.sh
 ```
 
 After a successful download and review, run
@@ -96,10 +96,12 @@ xpro
 
 | Mode | Who can reach the panel and Dashboard |
 |---|---|
-| **Standard** | Any IP. Authentication is still required. |
-| **GeoIP + Whitelist** | Selected countries, trusted networks, localhost and the server’s own addresses. |
-| **Whitelist only** | Only explicitly listed IPv4 addresses and CIDR networks. |
-| **Local only** | Only through an [SSH tunnel](docs/OPERATIONS.md) to the local Unix socket. |
+| **[1] GeoIP + Whitelist** | Selected countries, trusted networks, localhost and the server’s own addresses. |
+| **[2] Standard** | Any IP. Authentication is still required. |
+| **[3] Whitelist only** | Only explicitly listed IPv4 addresses and CIDR networks. |
+| **[4] Local only** | Only through an [SSH tunnel](docs/OPERATIONS.md) to the local Unix socket. |
+
+**Management** · [5] Add IP · [6] Remove IP · [7] Update GeoIP database · [0] Back
 
 Enter one or more countries, for example `RU, KZ`. Older installations without a list default to `RU`. Keep a second SSH session open until you verify browser access.
 
@@ -163,6 +165,8 @@ If the installed version is newer than the published release, choose **Latest Re
 > A clean reinstall deletes the existing database, including clients and connections. Before updating, take a VPS snapshot and [back up SQLite](docs/OPERATIONS.md).
 
 ## 🧪 Testing
+
+**v1.7.2** · Menu and update checks completed. [Results and limitations](docs/SERVER_TEST.md)
 
 | v1.7.1 check | Result |
 |---|---|

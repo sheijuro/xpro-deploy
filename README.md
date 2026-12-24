@@ -4,7 +4,7 @@
 
 **Русский** · [English](README.en.md)
 
-[![xpro v1.7.1](https://img.shields.io/badge/xpro-v1.7.1-238636?style=flat-square&logo=github)](https://github.com/sheijuro/xpro-deploy/releases/tag/v1.7.1)
+[![xpro v1.7.2](https://img.shields.io/badge/xpro-v1.7.2-238636?style=flat-square&logo=github)](https://github.com/sheijuro/xpro-deploy/releases/tag/v1.7.2)
 [![Debian 12 / 13](https://img.shields.io/badge/Debian-12%20%7C%2013-A81D33?style=flat-square&logo=debian)](https://www.debian.org/releases/)
 [![Ubuntu LTS](https://img.shields.io/badge/Ubuntu-LTS-E95420?style=flat-square&logo=ubuntu&logoColor=white)](https://ubuntu.com/server)
 [![3x-ui v3.13.0](https://img.shields.io/badge/3x--ui-v3.13.0-0969DA?style=flat-square)](https://github.com/MHSanaei/3x-ui/releases/tag/v3.13.0)
@@ -43,10 +43,10 @@ wget -4 -O xpro.sh https://raw.githubusercontent.com/sheijuro/xpro-deploy/main/x
 curl -4fsSL https://github.com/sheijuro/xpro-deploy/releases/latest/download/xpro.sh -o xpro.sh && less xpro.sh
 ```
 
-Для версии **v1.7.1** используй вместо этого
+Для версии **v1.7.2** используй вместо этого
 
 ```bash
-wget -4 -O xpro.sh https://github.com/sheijuro/xpro-deploy/releases/download/v1.7.1/xpro.sh && less xpro.sh
+wget -4 -O xpro.sh https://github.com/sheijuro/xpro-deploy/releases/download/v1.7.2/xpro.sh && less xpro.sh
 ```
 
 После успешной загрузки и просмотра запусти
@@ -96,10 +96,12 @@ xpro
 
 | Режим | Кто может открыть панель и Dashboard |
 |---|---|
-| **Standard** | Любой IP. Авторизация остаётся обязательной. |
-| **GeoIP + Whitelist** | Выбранные страны, доверенные сети, localhost и адреса сервера. |
-| **Whitelist only** | Только явно добавленные IPv4-адреса и подсети CIDR. |
-| **Local only** | Только через [SSH-туннель](docs/OPERATIONS.md) к локальному Unix-сокету. |
+| **[1] GeoIP + Whitelist** | Выбранные страны, доверенные сети, localhost и адреса сервера. |
+| **[2] Standard** | Любой IP. Авторизация остаётся обязательной. |
+| **[3] Whitelist only** | Только явно добавленные IPv4-адреса и подсети CIDR. |
+| **[4] Local only** | Только через [SSH-туннель](docs/OPERATIONS.md) к локальному Unix-сокету. |
+
+**Управление** · [5] Добавить IP · [6] Удалить IP · [7] Обновить базу GeoIP · [0] Назад
 
 Введи одну или несколько стран, например `RU, KZ`. Для прежних установок без списка используется `RU`. Держи вторую SSH-сессию открытой, пока не проверишь вход из браузера.
 
@@ -163,6 +165,8 @@ flowchart TD
 > Чистая переустановка удаляет существующую БД вместе с клиентами и подключениями. Перед обновлением сделай снимок VPS и [резервную копию SQLite](docs/OPERATIONS.md).
 
 ## 🧪 Тестирование
+
+**v1.7.2** · Проверены меню и обновление. [Результаты и ограничения](docs/SERVER_TEST.md)
 
 | Проверка v1.7.1 | Результат |
 |---|---|

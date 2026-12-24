@@ -34,7 +34,7 @@ export LC_ALL=C.UTF-8
 set -uo pipefail
 
 # ─── Константы ───────────────────────────────────────────────────────────────
-XPRO_VERSION="1.7.1"     # номер версии: показывается в шапке меню, совпадает с тегом релиза на GitHub
+XPRO_VERSION="1.7.2"     # номер версии: показывается в шапке меню, совпадает с тегом релиза на GitHub
 XUIDB="/etc/x-ui/x-ui.db"
 XUI_DIR="/usr/local/x-ui"
 STATE_DIR="/etc/xpro"
@@ -2138,7 +2138,8 @@ action_site_custom() {
                 rm -f "$tmp"; msg_wrn "Файл не найден: ${src}" "File not found: ${src}"; return
             fi
             cp -f "$src" "$tmp" ;;
-        *)  rm -f "$tmp"; return ;;
+        0|"") rm -f "$tmp"; return 0 ;;
+        *)  rm -f "$tmp"; msg_wrn "Нет такого пункта." "No such item."; return 1 ;;
     esac
 
     # Защита от пустой страницы и от случайной вставки не того текста
@@ -2564,18 +2565,22 @@ action_geoip() {
         say "${ESC}[1;32m── GeoIP и Whitelist (панель 3x-ui и дашборд) ──${ESC}[0m" "${ESC}[1;32m── GeoIP and Whitelist (3x-ui panel and dashboard) ──${ESC}[0m"
         geoip_status
         echo
-        say "  [1] Включить GeoIP-защиту" "  [1] Enable GeoIP protection"
+        say "  ── Режимы доступа ──" "  ── Access modes ──"
+        say "  [1] GeoIP + whitelist" "  [1] GeoIP + whitelist"
         say "  [2] Стандартный — без фильтра по IP" "  [2] Standard — no IP filter"
-        say "  [6] Только белый список" "  [6] Whitelist only"
-        say "  [7] Только локальный доступ через SSH" "  [7] Local only via SSH"
-        say "  [3] Добавить IP в whitelist" "  [3] Add an IP to the whitelist"
-        say "  [4] Удалить IP из whitelist" "  [4] Remove an IP from the whitelist"
-        say "  [5] Обновить базу GeoIP" "  [5] Update the GeoIP database"
+        say "  [3] Только белый список" "  [3] Whitelist only"
+        say "  [4] Только локальный доступ через SSH" "  [4] Local only via SSH"
+        echo
+        say "  ── Управление ──" "  ── Management ──"
+        say "  [5] Добавить IP в whitelist" "  [5] Add an IP to the whitelist"
+        say "  [6] Удалить IP из whitelist" "  [6] Remove an IP from the whitelist"
+        say "  [7] Обновить базу GeoIP" "  [7] Update the GeoIP database"
         say "  [0] Назад" "  [0] Back"
         read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || input_closed
-        if [[ $INSTALLED == n && "$c" =~ ^[12567]$ ]]; then
+        c="${c//[[:space:]]/}"
+        if [[ $INSTALLED == n && "$c" =~ ^[12347]$ ]]; then
             msg_wrn "GeoIP защищает панель и дашборд — сначала установите 3x-ui (пункт [1] главного меню)." "GeoIP protects the panel and dashboard — install 3x-ui first (item [1] of the main menu)."
-            msg_inf "Whitelist можно заполнить уже сейчас (пункты [3] и [4]): он применится при включении." "The whitelist can be filled right now (items [3] and [4]): it is applied when GeoIP is enabled."
+            msg_inf "Whitelist можно заполнить уже сейчас (пункты [5] и [6]): он применится при включении." "The whitelist can be filled right now (items [5] and [6]): it is applied when GeoIP is enabled."
             continue
         fi
         case "$c" in
@@ -2585,14 +2590,14 @@ action_geoip() {
                 whitelist_ask
                 admin_mode geo "$codes" ;;
             2)  admin_mode standard ;;
-            6)  admin_mode whitelist ;;
-            7)  say "SSH: используйте /run/xpro-nginx/ssh/admin.sock (см. docs/SERVER_TEST.md)" "SSH target: /run/xpro-nginx/ssh/admin.sock (see docs/SERVER_TEST.md)"
+            3)  admin_mode whitelist ;;
+            4)  say "SSH: используйте /run/xpro-nginx/ssh/admin.sock (см. docs/SERVER_TEST.md)" "SSH target: /run/xpro-nginx/ssh/admin.sock (see docs/SERVER_TEST.md)"
                 admin_mode local ;;
-            3)  askl ip "IP или подсеть" "IP or subnet"
+            5)  askl ip "IP или подсеть" "IP or subnet"
                 [[ -n "$ip" ]] && whitelist_add "$ip" ;;
-            4)  askl ip "IP или подсеть для удаления" "IP or subnet to remove"
+            6)  askl ip "IP или подсеть для удаления" "IP or subnet to remove"
                 [[ -z "$ip" ]] || change_whitelist del "$ip" || msg_wrn "Whitelist не изменён." "Whitelist unchanged." ;;
-            5)  geoip_download_db || msg_wrn "Не удалось скачать базу." "Failed to download the database." ;;
+            7)  geoip_download_db || msg_wrn "Не удалось скачать базу." "Failed to download the database." ;;
             0)  return ;;
             *)  msg_wrn "Нет такого пункта." "No such item." ;;
         esac
@@ -3741,6 +3746,7 @@ action_f2b() {
         say "  [5] Установить / обновить только Fail2ban (без дашборда)" "  [5] Install / update Fail2ban only (no dashboard)"
         say "  [0] Назад" "  [0] Back"
         read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || input_closed
+        c="${c//[[:space:]]/}"
         if [[ $INSTALLED == n && "$c" =~ ^[123]$ ]]; then
             msg_wrn "Дашборду нужна установленная 3x-ui (пункт [1] главного меню)." "The dashboard requires an installed 3x-ui (item [1] of the main menu)."
             msg_inf "Сам Fail2ban можно поставить уже сейчас — пункт [5]." "Fail2ban itself can be installed right now — item [5]."
@@ -3748,7 +3754,6 @@ action_f2b() {
         fi
         case "$c" in
             1)  f2b_dash_setup ;;
-            5)  f2b_install ;;
             2)  if [[ -z "$F2B_PATH" ]]; then msg_wrn "Дашборд не установлен." "The dashboard is not installed."; continue; fi
                 dash_ask_credentials
                 if dash_password_change; then
@@ -3765,6 +3770,7 @@ action_f2b() {
                 if [[ $INSTALLED == y ]]; then dash_remove_files; apply_nginx && save_state; fi
                 remove_xpro_jails || return 1
                 msg_ok "Правила Xpro и дашборд удалены. Пакет Fail2ban сохранён." "Xpro jails and dashboard removed. Fail2ban package retained." ;;
+            5)  f2b_install ;;
             0)  return ;;
             *)  msg_wrn "Нет такого пункта." "No such item." ;;
         esac
@@ -5442,6 +5448,8 @@ action_dot() {
            else
                msg_inf "Он и так выключен." "It is already off."
            fi ;;
+        0|"") return 0 ;;
+        *) msg_wrn "Нет такого пункта." "No such item." ;;
     esac
 }
 
@@ -5519,7 +5527,11 @@ action_settings() {
         say "  [12] Шифрованный DNS (DNS over TLS)" "  [12] Encrypted DNS (DNS over TLS)"
         say "  [13] Язык / Language"
         say "  ── Опасная зона ──" "  ── Danger zone ──"
-        [[ $INSTALLED == y ]] && say "  ${ESC}[1;31m[14]${ESC}[0m Переустановить 3x-ui с нуля (база будет удалена)" "  ${ESC}[1;31m[14]${ESC}[0m Reinstall 3x-ui from scratch (the database will be deleted)"
+        if [[ $INSTALLED == y ]]; then
+            say "  ${ESC}[1;31m[14]${ESC}[0m Переустановить 3x-ui с нуля (база будет удалена)" "  ${ESC}[1;31m[14]${ESC}[0m Reinstall 3x-ui from scratch (the database will be deleted)"
+        else
+            say "  [14] Переустановка (после установки 3x-ui)" "  [14] Reinstall (requires 3x-ui)"
+        fi
         say "  ${ESC}[1;31m[15]${ESC}[0m Удалить Xpro и базу 3x-ui" "  ${ESC}[1;31m[15]${ESC}[0m Remove Xpro and the 3x-ui database"
         say "  [0] Назад" "  [0] Back"
         read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || return
@@ -6108,6 +6120,7 @@ action_updates() {
         say "  [4] Обновить базу GeoIP" "  [4] Update the GeoIP database"
         say "  [0] Назад" "  [0] Back"
         read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || input_closed
+        c="${c//[[:space:]]/}"
         case "$c" in
             1) action_update ;;
             2) update_system ;;
@@ -6180,6 +6193,7 @@ show_menu() {
     else
         say "  ${ESC}[1;32m[1]${ESC}[0m 🚀 Установить 3x-ui с нуля (Nginx, SSL, UFW, БД)" \
             "  ${ESC}[1;32m[1]${ESC}[0m 🚀 Install 3x-ui from scratch (Nginx, SSL, UFW, DB)"
+        say "  [2] Управление пользователями (после установки 3x-ui)" "  [2] Manage users (requires 3x-ui)"
     fi
     say "  ${ESC}[1;32m[3]${ESC}[0m 🛠  Настройки сервера (подключения, заглушка, пути, защита, язык / language)" \
         "  ${ESC}[1;32m[3]${ESC}[0m 🛠  Server settings (connections, decoy site, paths, protection, language / язык)"
@@ -6430,7 +6444,7 @@ main_menu() {
         echo
         case "$choice" in
             1) if [[ $INSTALLED == y ]]; then action_access; else action_install; fi; pause ;;
-            2) if [[ $INSTALLED == y ]]; then action_users; else msg_wrn "Этот пункт появится после установки 3x-ui (пункт [1])." "This item appears after 3x-ui is installed (item [1])."; sleep 2; fi ;;
+            2) if [[ $INSTALLED == y ]]; then action_users; else msg_wrn "Этот пункт доступен после установки 3x-ui (пункт [1])." "This item is available after 3x-ui is installed (item [1])."; sleep 2; fi ;;
             3) action_settings ;;
             4) action_status_menu ;;
             5) action_updates ;;

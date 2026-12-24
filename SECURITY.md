@@ -18,7 +18,7 @@ The [audit](docs/AUDIT.md) records the current security scope and known limitati
 
 Исключите пароли, токены, ссылки подписок, приватные ключи, идентификаторы и адреса клиентов, базы и сырые конфиги. До согласования раскрытия сохраняйте детали в приватном канале. Об уязвимостях зависимостей сообщайте по правилам соответствующих проектов. Область проверок xpro описана в [аудите](docs/AUDIT.md).
 
-## Xpro 1.7.1
+## Xpro 1.7.2
 
 Treat /etc/xpro, SQLite snapshots and legacy summaries as private. Never publish terminal recordings containing setup credentials. Rotate exposed secrets.
 
