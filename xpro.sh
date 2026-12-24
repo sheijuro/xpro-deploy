@@ -6102,15 +6102,7 @@ action_updates() {
         say "  Данные не затрагиваются: база 3x-ui, конфиги Nginx и Fail2ban, сертификаты остаются как есть." \
             "  Your data is not touched: the 3x-ui database, Nginx and Fail2ban configs and certificates stay as they are."
         echo
-        if [[ $UPDATE_KIND == patch ]]; then
-            say "  ${ESC}[1;33m[1]${ESC}[0m Установить исправление скрипта xpro (версия ${XPRO_VERSION})" \
-                "  ${ESC}[1;33m[1]${ESC}[0m Install a fix for the xpro script (version ${XPRO_VERSION})"
-        elif [[ -n "$UPDATE_VERSION" ]]; then
-            say "  ${ESC}[1;33m[1]${ESC}[0m Обновить скрипт xpro до ${UPDATE_VERSION} (сейчас ${XPRO_VERSION})" \
-                "  ${ESC}[1;33m[1]${ESC}[0m Update the xpro script to ${UPDATE_VERSION} (current ${XPRO_VERSION})"
-        else
-            say "  [1] Проверить обновление скрипта xpro (сейчас ${XPRO_VERSION})" "  [1] Check for an xpro script update (current ${XPRO_VERSION})"
-        fi
+        say "  [1] Обновить xpro (Latest Release / Main)" "  [1] Update xpro (Latest Release / Main)"
         say "  [2] Обновить пакеты системы" "  [2] Upgrade system packages"
         say "  [3] Обновить панель 3x-ui" "  [3] Update the 3x-ui panel"
         say "  [4] Обновить базу GeoIP" "  [4] Update the GeoIP database"
@@ -6193,15 +6185,7 @@ show_menu() {
         "  ${ESC}[1;32m[3]${ESC}[0m 🛠  Server settings (connections, decoy site, paths, protection, language / язык)"
     say "  ${ESC}[1;32m[4]${ESC}[0m 📊 Статус служб (Nginx, 3x-ui, Fail2ban)" \
         "  ${ESC}[1;32m[4]${ESC}[0m 📊 Service status (Nginx, 3x-ui, Fail2ban)"
-    if [[ $UPDATE_KIND == patch ]]; then
-        say "  ${ESC}[1;33m[5]${ESC}[0m 🔄 Обновить систему и скрипт — ${ESC}[1;33mдоступно исправление${ESC}[0m" \
-            "  ${ESC}[1;33m[5]${ESC}[0m 🔄 Update the system and script — ${ESC}[1;33ma fix is available${ESC}[0m"
-    elif [[ -n "$UPDATE_VERSION" ]]; then
-        say "  ${ESC}[1;33m[5]${ESC}[0m 🔄 Обновить систему и скрипт — доступна версия ${ESC}[1;33m${UPDATE_VERSION}${ESC}[0m" \
-            "  ${ESC}[1;33m[5]${ESC}[0m 🔄 Update the system and script — version ${ESC}[1;33m${UPDATE_VERSION}${ESC}[0m is available"
-    else
-        say "  ${ESC}[1;32m[5]${ESC}[0m 🔄 Обновить систему и скрипт" "  ${ESC}[1;32m[5]${ESC}[0m 🔄 Update the system and script"
-    fi
+    say "  ${ESC}[1;32m[5]${ESC}[0m 🔄 Обновить систему и скрипт" "  ${ESC}[1;32m[5]${ESC}[0m 🔄 Update the system and script"
     say "  ${ESC}[1;37m[0]${ESC}[0m 🚪 Выход" "  ${ESC}[1;37m[0]${ESC}[0m 🚪 Exit"
     echo
 }
@@ -6253,61 +6237,140 @@ install_xpro() {
 }
 
 # ─── Обновление скрипта ──────────────────────────────────────────────────────
-# Проверка сравнивает установленный скрипт с файлом в репозитории (ветка main):
-#   • номер версии там больше — «доступна новая версия»;
-#   • номер тот же, но файл отличается — «доступно исправление»: так приходят мелкие правки,
-#     ради которых не хочется выпускать отдельную версию;
-#   • файл совпадает — обновлять нечего.
-# Сама замена файла — только по пункту меню и после подтверждения.
-XPRO_UPDATE_URL="https://api.github.com/repos/sheijuro/xpro-deploy/contents/xpro.sh?ref=main"
-UPDATE_VERSION=""          # номер версии в репозитории, если есть что ставить
-UPDATE_KIND=""             # version — новая версия, patch — исправление той же версии
-
-# Один ответ GitHub Contents API содержит файл и идентификатор его Git blob.
-xpro_fetch() {
-    local out="$1" t="$2" meta="$1.json"
+# Latest Release uses the published asset digest. Main uses the Git blob ID.
+xpro_get() {
+    local url="$1" out="$2"
     if command -v curl >/dev/null 2>&1; then
-        curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 8 --max-time "$t" \
-            -H 'Cache-Control: no-cache' -o "$meta" "$XPRO_UPDATE_URL" || return 1
+        curl -q --proto '=https' --proto-redir '=https' -4fsSL --connect-timeout 8 --max-time 60 \
+            --max-filesize 4194304 -H 'Cache-Control: no-cache' -o "$out" "$url"
     else
-        timeout "$t" wget --https-only -q -T 10 -t 1 -O "$meta" "$XPRO_UPDATE_URL" || return 1
+        timeout 60 wget -4 --https-only -nv -T 10 -t 1 -O "$out" "$url"
     fi
-    python3 - "$meta" "$out" <<'PY'
-import base64, hashlib, json, pathlib, sys
-entry = json.loads(pathlib.Path(sys.argv[1]).read_bytes())
-if (entry.get('path'), entry.get('type'), entry.get('encoding')) != ('xpro.sh', 'file', 'base64'):
+}
+
+xpro_fetch() {
+    local out="$1" channel="$2" base=https://api.github.com/repos/sheijuro/xpro-deploy
+    local endpoint details tag size digest
+    case "$channel" in
+        release) endpoint=releases/latest ;;
+        main) endpoint='contents/xpro.sh?ref=main' ;;
+        *) return 1 ;;
+    esac
+    xpro_get "$base/$endpoint" "$out.json" || return 2
+    details=$(python3 - "$channel" "$out.json" "$out" <<'PY'
+import base64, binascii, hashlib, json, pathlib, re, sys
+channel, meta, dest = sys.argv[1:]
+try:
+    obj = json.loads(pathlib.Path(meta).read_bytes())
+    if channel == 'release':
+        tag = obj['tag_name']
+        if obj['draft'] is not False or obj['prerelease'] is not False or not re.fullmatch(r'v\d+\.\d+\.\d+', tag, re.ASCII):
+            sys.exit(1)
+        asset, = [a for a in obj['assets'] if a['name'] == 'xpro.sh']
+        size, digest = asset['size'], asset['digest']
+        if (asset['state'] != 'uploaded' or type(size) is not int or not 0 < size <= 4194304
+                or not re.fullmatch(r'sha256:[a-f0-9]{64}', digest)):
+            sys.exit(1)
+        print(tag, size, digest[7:])
+    else:
+        if (obj['path'], obj['type'], obj['encoding']) != ('xpro.sh', 'file', 'base64'):
+            sys.exit(1)
+        data = base64.b64decode(''.join(obj['content'].split()), validate=True)
+        blob = b'blob ' + str(len(data)).encode() + b'\0' + data
+        if not data or len(data) != obj['size'] or hashlib.sha1(blob).hexdigest() != obj['sha']:
+            sys.exit(1)
+        pathlib.Path(dest).write_bytes(data)
+        print('-', len(data), hashlib.sha256(data).hexdigest())
+except (ValueError, KeyError, TypeError, AttributeError, OSError, binascii.Error):
     sys.exit(1)
-data = base64.b64decode(''.join(entry['content'].split()), validate=True)
-blob = b'blob ' + str(len(data)).encode() + b'\0' + data
-if len(data) != entry['size'] or hashlib.sha1(blob).hexdigest() != entry['sha']:
-    sys.exit(1)
-pathlib.Path(sys.argv[2]).write_bytes(data)
 PY
-}
-
-# Файл, который сейчас работает (установленная команда xpro или запущенный xpro.sh)
-xpro_self() { readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "$XPRO_BIN"; }
-
-# check_update КАНДИДАТ — проверить и оставить ровно тот файл, который будет установлен.
-# Скачивается весь файл (около 250 КБ): по нему видно и номер версии, и любые мелкие правки.
-check_update() {
-    local tmp="$1" remote self
-    UPDATE_VERSION=""; UPDATE_KIND=""
-    xpro_fetch "$tmp" 60 || return 1
-    [[ "$(head -n1 "$tmp")" == '#!/bin/bash' ]] && bash -n "$tmp" || return 1
-    remote=$(sed -nE 's/^XPRO_VERSION="([0-9]+\.[0-9]+\.[0-9]+)"([[:space:]]*(#.*)?)$/\1/p' "$tmp")
-    [[ "$remote" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-    self=$(xpro_self)
-    if [[ "$remote" == "$XPRO_VERSION" ]]; then
-        if ! cmp -s "$tmp" "$self"; then UPDATE_KIND="patch"; UPDATE_VERSION="$remote"; fi
-    elif [[ "$(printf '%s\n' "$remote" "$XPRO_VERSION" | sort -V | tail -1)" == "$remote" ]]; then
-        UPDATE_KIND=version; UPDATE_VERSION="$remote"
+    ) || return 1
+    read -r tag size digest <<<"$details" || return 1
+    if [[ $channel == release ]]; then
+        xpro_get "https://github.com/sheijuro/xpro-deploy/releases/download/$tag/xpro.sh" "$out" || return 2
     fi
-    return 0
+    [[ $(stat -c %s -- "$out") == "$size" ]] || return 1
+    printf '%s  %s\n' "$digest" "$out" | sha256sum --status -c - || return 1
+    UPDATE_DIGEST=$digest
+    UPDATE_TAG=$tag
 }
+
+xpro_version() {
+    local version
+    version=$(sed -nE 's/^XPRO_VERSION="([0-9]+\.[0-9]+\.[0-9]+)"([[:space:]]*(#.*)?)$/\1/p' "$1") || return 1
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    printf '%s' "$version"
+}
+
+check_update() {
+    local tmp="$1" channel="$2" self="$XPRO_BIN" highest
+    UPDATE_KIND=current
+    if [[ ! -f $self ]]; then self=${BASH_SOURCE[0]}; fi
+    INSTALLED_VERSION=$(xpro_version "$self") || return 1
+    xpro_fetch "$tmp" "$channel" || return $?
+    [[ $(head -n1 "$tmp") == '#!/bin/bash' ]] && bash -n "$tmp" || return 1
+    UPDATE_VERSION=$(xpro_version "$tmp") || return 1
+    [[ $channel == main || $UPDATE_TAG == "v$UPDATE_VERSION" ]] || return 1
+    if [[ $UPDATE_VERSION == "$INSTALLED_VERSION" ]]; then
+        cmp -s "$tmp" "$self" || { [[ $? == 1 ]] || return 1; UPDATE_KIND=patch; }
+    else
+        highest=$(printf '%s\n' "$UPDATE_VERSION" "$INSTALLED_VERSION" | sort -V | tail -1) || return 1
+        if [[ $highest == "$UPDATE_VERSION" ]]; then UPDATE_KIND=version; else UPDATE_KIND=downgrade; fi
+    fi
+}
+
+# Never execute the downloaded CLI to inspect its state format.
+xpro_downgrade_ready() (
+    local candidate="$1"
+    if [[ ! -e $STATE_FILE && ! -L $STATE_FILE ]]; then
+        [[ ! -e $XUIDB && ! -e /etc/nginx/sites-available/xpro.conf && ! -e $STATE_DIR ]]
+        return
+    fi
+    [[ -s $XUIDB && -f $STATE_FILE && ! -L $STATE_FILE ]] || return 1
+    python3 - "$candidate" "$STATE_FILE" <<'PY' || return 1
+from pathlib import Path
+import re, sys
+script, state = (Path(p).read_text() for p in sys.argv[1:])
+matches = re.findall(r'^STATE_VARS=\(([A-Z0-9_ ]+)\)$', script, re.M)
+if len(matches) != 1:
+    sys.exit(1)
+fields = matches[0]
+keys = [line.partition('=')[0] for line in state.splitlines()]
+required = {'MAIN_DOMAIN','PANEL_PORT','PANEL_PATH','SUB_PORT','SUB_PATH','GEOIP_ENABLED','PORT80_MODE'}
+if not required.issubset(keys) or len(keys) != len(set(keys)) or set(keys) - set(fields.split()):
+    sys.exit(1)
+PY
+    load_state && admin_config_valid || return 1
+    if [[ $ADMIN_MODE == whitelist || $ADMIN_MODE == geo ]]; then whitelist_list >/dev/null || return 1; fi
+    if [[ $ADMIN_MODE == local ]]; then grep -Fq '/run/xpro-nginx/ssh/admin.sock' "$candidate" || return 1; fi
+    if [[ -n $F2B_PATH ]]; then grep -Fq "DASH_SOCKET=$DASH_SOCKET" "$candidate" || return 1; fi
+    if [[ -f $F2B_JAIL_LOCAL ]] && command -v fail2ban-client >/dev/null; then fail2ban-client -t || return 1; fi
+)
+
+xpro_downgrade_backup() (
+    umask 077
+    local dest path
+    dest=$(mktemp -d /root/xpro-downgrade.XXXXXXXX) || return 1
+    msg_inf "Резервная копия: $dest" "Backup: $dest"
+    for path in "$XPRO_BIN" "$STATE_DIR" /etc/nginx /etc/fail2ban "$NGINX_RUNTIME_UNIT" /etc/systemd/system/xpro-dashboard.service; do
+        if [[ -e $path ]]; then (cd / && cp -a --parents -- "${path#/}" "$dest") || return 1; fi
+    done
+    if [[ -f $XUIDB ]]; then backup_db "$dest/x-ui.sqlite" || return 1; fi
+)
 
 action_update() {
-    install_xpro_update
+    local channel choice
+    say "  [1] Latest Release — стабильный выпуск (рекомендуется)" "  [1] Latest Release — stable release (recommended)"
+    say "  [2] Main — код из основной ветки" "  [2] Main — current branch code"
+    say "  [0] Назад" "  [0] Back"
+    read -rp "$(L '  Источник [1]: ' '  Source [1]: ')" choice || input_closed
+    case "$choice" in
+        1|"") channel=release ;;
+        2) channel=main ;;
+        0) return 0 ;;
+        *) msg_wrn "Нет такого пункта." "No such item."; return 1 ;;
+    esac
+    install_xpro_update "$channel"
     case $? in
         10) exec "$XPRO_BIN" 9>&- ;;
         0) return 0 ;;
@@ -6316,21 +6379,43 @@ action_update() {
 }
 
 install_xpro_update() (
-    local dir candidate
+    local channel="$1" dir candidate rc=0
+    local UPDATE_KIND UPDATE_VERSION UPDATE_DIGEST UPDATE_TAG INSTALLED_VERSION
     dir=$(mktemp -d -- "$(dirname "$XPRO_BIN")/.xpro-update.XXXXXXXX") || return 1
     trap 'rm -rf -- "$dir"' EXIT
+    trap 'exit 1' HUP TERM INT
     candidate="$dir/xpro"
-    check_update "$candidate" || return 1
-    if [[ -z "$UPDATE_KIND" ]]; then
-        msg_inf "Обновлений нет." "No updates available."; return 0
+    check_update "$candidate" "$channel" || rc=$?
+    case $rc in
+        0) ;;
+        2) msg_wrn "GitHub недоступен или загрузка прервана." "GitHub unavailable or download interrupted."; return 1 ;;
+        *) msg_wrn "Ошибка проверки файла или метаданных." "File or metadata verification failed."; return 1 ;;
+    esac
+    case "$UPDATE_KIND" in
+        current) msg_inf "Уже установлена актуальная версия $UPDATE_VERSION." "Already up to date ($UPDATE_VERSION)."; return 0 ;;
+        version) msg_inf "Доступна новая версия $UPDATE_VERSION." "New version available: $UPDATE_VERSION." ;;
+        patch) msg_inf "Версия $UPDATE_VERSION совпадает, но файл отличается. Возможна замена локальных исправлений." \
+                       "Same version $UPDATE_VERSION, different file. Local fixes may be replaced." ;;
+        downgrade)
+            msg_wrn "Установленная версия $INSTALLED_VERSION новее, чем $UPDATE_VERSION." "Installed $INSTALLED_VERSION is newer than $UPDATE_VERSION."
+            if [[ $channel != release ]]; then
+                msg_inf "Для перехода на стабильную версию выбери Latest Release." "Choose Latest Release to switch to stable."
+                return 0
+            fi ;;
+    esac
+    echo "  SHA-256: $UPDATE_DIGEST"
+    if [[ $UPDATE_KIND == downgrade ]]; then
+        confirm_danger "Перейти с $INSTALLED_VERSION на стабильную $UPDATE_VERSION? Будет создана резервная копия." \
+                       "Downgrade $INSTALLED_VERSION to stable $UPDATE_VERSION? A backup will be created." || return 0
+        xpro_downgrade_ready "$candidate" || { msg_wrn "Совместимость состояния и конфигурации не подтверждена." "State and configuration compatibility could not be verified."; return 1; }
+        xpro_downgrade_backup || { msg_wrn "Ошибка резервирования." "Backup failed."; return 1; }
+    else
+        confirml "Заменить установленный скрипт?" "Replace the installed script?" n || return 0
     fi
-    msg_inf "Кандидат $UPDATE_VERSION, SHA-256: $(sha256sum "$candidate" | cut -d' ' -f1)" \
-            "Candidate $UPDATE_VERSION, SHA-256: $(sha256sum "$candidate" | cut -d' ' -f1)"
-    confirml "Заменить скрипт версией из репозитория (локальные исправления могут отличаться)?" \
-             "Replace the script with the repository version (local fixes may differ)?" n || return 0
-    if [[ -f "$XPRO_BIN" ]]; then
-        cp -p -- "$XPRO_BIN" "$dir/previous" && mv -fT -- "$dir/previous" "${XPRO_BIN}.bak" || return 1
+    if [[ -f $XPRO_BIN ]]; then
+        cp -p -- "$XPRO_BIN" "$dir/previous" && mv -fT -- "$dir/previous" "$XPRO_BIN.bak" || return 1
     fi
+    printf '%s  %s\n' "$UPDATE_DIGEST" "$candidate" | sha256sum --status -c - || return 1
     chmod 755 "$candidate" && mv -fT -- "$candidate" "$XPRO_BIN" || return 1
     return 10
 )
