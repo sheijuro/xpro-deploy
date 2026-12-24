@@ -34,7 +34,7 @@ export LC_ALL=C.UTF-8
 set -uo pipefail
 
 # ─── Константы ───────────────────────────────────────────────────────────────
-XPRO_VERSION="1.7.0"     # номер версии: показывается в шапке меню, совпадает с тегом релиза на GitHub
+XPRO_VERSION="1.7.1"     # номер версии: показывается в шапке меню, совпадает с тегом релиза на GitHub
 XUIDB="/etc/x-ui/x-ui.db"
 XUI_DIR="/usr/local/x-ui"
 STATE_DIR="/etc/xpro"
@@ -204,7 +204,7 @@ gen_random_string() { head -c 4096 /dev/urandom | tr -dc 'a-zA-Z0-9' | head -c "
 gen_group_id()      { head -c 4096 /dev/urandom | tr -dc 'a-z0-9'    | head -c 16; }
 
 # ─── Состояние установки (домены, пути, порты) ───────────────────────────────
-STATE_VARS=(MAIN_DOMAIN REALITY_DOMAIN PANEL_PORT PANEL_PATH SUB_PORT SUB_PATH JSON_PATH PROJECT_NAME F2B_PATH GEOIP_ENABLED PORT80_MODE ADMIN_MODE)
+STATE_VARS=(MAIN_DOMAIN REALITY_DOMAIN PANEL_PORT PANEL_PATH SUB_PORT SUB_PATH JSON_PATH PROJECT_NAME F2B_PATH GEOIP_ENABLED PORT80_MODE ADMIN_MODE GEOIP_ALLOW_COUNTRY)
 
 save_state() (
     local v tmp
@@ -219,6 +219,7 @@ save_state() (
 load_state() {
     [[ -f "$STATE_FILE" ]] || return 1
     ADMIN_MODE=standard
+    GEOIP_ALLOW_COUNTRY=RU
     # state.env is a root-owned, dynamically located file containing printf %q assignments.
     local owner_mode
     owner_mode=$(stat -c '%u:%a' -- "$STATE_FILE") || return 1
@@ -226,6 +227,7 @@ load_state() {
     # shellcheck disable=SC1090
     . "$STATE_FILE" || return 1
     if [[ $GEOIP_ENABLED == y ]]; then ADMIN_MODE=geo; fi
+    GEOIP_ALLOW_COUNTRY=$(country_codes "$GEOIP_ALLOW_COUNTRY") || return 1
     case "$ADMIN_MODE:$GEOIP_ENABLED" in standard:n|geo:y|local:n|whitelist:n) ;; *) return 1;; esac
 }
 
@@ -244,9 +246,10 @@ require_install() {
 # ─── Чтение inbounds из базы ─────────────────────────────────────────────────
 # Все подключения на 127.0.0.1 в виде JSON-массива (sqlite3 -json на пустой выборке молчит)
 inbounds_json() {
-    local out
+    local out scope
+    scope=$(local_inbound_scope) || return 1
     out=$(sqlite3 -readonly -cmd '.timeout 5000' -json "$XUIDB" \
-        "SELECT id, enable, remark, port, protocol, settings, stream_settings FROM inbounds WHERE listen='127.0.0.1' ORDER BY id;") || return 1
+        "SELECT id, enable, remark, port, protocol, settings, stream_settings FROM inbounds WHERE listen='127.0.0.1' $scope ORDER BY id;") || return 1
     echo "${out:-[]}"
 }
 
@@ -267,12 +270,17 @@ import json, sqlite3, sys
 from pathlib import Path
 database, skip, candidate = sys.argv[1:]
 db = sqlite3.connect(Path(database).resolve().as_uri() + '?mode=ro', uri=True, timeout=10)
-rows = list(db.execute("SELECT port,stream_settings FROM inbounds WHERE listen='127.0.0.1' AND enable=1 AND id<>? ORDER BY id", (int(skip),)))
+columns = {row[1] for row in db.execute("PRAGMA table_info(inbounds)")}
+scope = " AND COALESCE(node_id,0)=0" if "node_id" in columns else ""
+rows = list(db.execute("SELECT port,stream_settings FROM inbounds WHERE listen='127.0.0.1' AND enable=1 AND id<>?" + scope + " ORDER BY id", (int(skip),)))
 if candidate:
     rows.append((1, candidate))
 for port, raw in rows:
     stream = json.loads(raw)
     security, net = stream.get('security'), stream.get('network')
+    if net == 'splithttp':
+        net = 'xhttp'
+        stream.setdefault('xhttpSettings', stream.get('splithttpSettings'))
     if security == 'reality':
         names = stream['realitySettings']['serverNames']
         if not isinstance(names, list) or not names:
@@ -713,7 +721,16 @@ set_host() {              # INBOUND_ID SEC SNI NET
         if [[ "${4:-}" == ws ]]; then alpn='["http/1.1"]'; else alpn='["h2","http/1.1"]'; fi
     fi
     [[ $HAS_GROUP_ID == y ]] && { gid_col='group_id,'; gid_val="'$(gen_group_id)',"; }
-    printf '%s\n' "DELETE FROM hosts WHERE inbound_id=${id};
+    if [[ $id =~ ^[0-9]+$ ]]; then
+        # Preserve grouped hosts, aliases and operator-supplied overrides.
+        printf '%s\n' "UPDATE hosts SET address='$(sq "$addr")', security='$sec',
+            fingerprint='$(sq "$fp")', alpn='$alpn'
+            WHERE inbound_id=$id AND sort_order=0 AND remark='' AND port=443
+              AND address IN ('$(sq "$MAIN_DOMAIN")','$(sq "$3")','$(sq "${5:-}")')
+              AND (SELECT count(*) FROM hosts WHERE inbound_id=$id)=1;"
+        return
+    fi
+    printf '%s\n' "
         INSERT INTO hosts (inbound_id, ${gid_col} sort_order, remark, address, port, security, fingerprint, alpn)
         VALUES (${id}, ${gid_val} 0, '', '$(sq "$addr")', 443, '${sec}', '$(sq "$fp")', '${alpn}');"
 }
@@ -728,10 +745,10 @@ set_host() {              # INBOUND_ID SEC SNI NET
 settings_with_fallbacks() {
     if [[ "$2" == tls ]]; then
         jq -c --arg h2 "127.0.0.1:${FB_H2_PORT}" --arg h1 "127.0.0.1:${FB_H1_PORT}" \
-            '.fallbacks = [{alpn:"h2", dest:$h2, xver:0}, {dest:$h1, xver:0}]' <<<"$1"
+            '.fallbacks = [(.fallbacks // [])[] | select(.dest != $h1 and .dest != $h2)] + [{alpn:"h2", dest:$h2, xver:0}, {dest:$h1, xver:0}]' <<<"$1"
     elif [[ "${3:-}" == tls ]]; then
         # Подключение перестало быть TLS-подключением — наши fallback ему больше не нужны
-        jq -c 'if has("fallbacks") then .fallbacks = [] else . end' <<<"$1"
+        jq -c --arg h2 "127.0.0.1:$FB_H2_PORT" --arg h1 "127.0.0.1:$FB_H1_PORT" 'if has("fallbacks") then .fallbacks |= map(select(.dest != $h1 and .dest != $h2)) else . end' <<<"$1"
     else
         printf '%s' "$1"
     fi
@@ -818,6 +835,9 @@ collect_one_inbound() {
 
     ask_port port "$(L "  Локальный порт подключения, напр. 440, 444, 445" "  Local port of the connection, e.g. 440, 444, 445")"
     choose_variant
+    if [[ $V_SEC == reality ]]; then
+        msg_wrn "REALITY: обновите клиенты без поддержки X25519MLKEM768." "REALITY: update clients that lack X25519MLKEM768 support."
+    fi
     if needs_sni "$V_SEC"; then
         say "  Nginx различает такие подключения на 443 только по SNI — нужен отдельный (под)домен." \
             "  Nginx tells such connections apart on 443 only by SNI — a separate (sub)domain is required."
@@ -1110,7 +1130,10 @@ ensure_nginx_includes() {
         return 0
     fi
     bak="${f}.xpro-bak.$(date +%s)"
-    [[ -f "$f" ]] && cp -a "$f" "$bak"
+    if [[ -f "$f" ]]; then
+        confirml "Нестандартный nginx.conf. Сохранить копию и заменить?" "Back up and replace nonstandard nginx.conf?" n || return 1
+        cp -a "$f" "$bak" || return 1
+    fi
     msg_wrn "nginx.conf не подключает папки сайтов — заменяю его стандартным (прежний: ${bak})." \
             "nginx.conf does not include the site folders — replacing it with a standard one (previous: ${bak})."
     mkdir -p /etc/nginx/conf.d /etc/nginx/sites-enabled /etc/nginx/stream-enabled /etc/nginx/modules-enabled
@@ -1154,6 +1177,13 @@ EOF
 
 setup_nginx_base() {
     ensure_nginx_includes || return 1
+    local managed
+    for managed in /etc/nginx/stream-enabled/stream.conf /etc/nginx/sites-available/xpro.conf; do
+        if [[ -e $managed ]] && ! grep -q '^# Сгенерировано xpro.sh' "$managed"; then
+            msg_wrn "Чужой конфиг сохранён: $managed" "Unmanaged configuration preserved: $managed"
+            return 1
+        fi
+    done
     mkdir -p /etc/nginx/stream-enabled /etc/nginx/conf.d || return 1
     grep -q 'stream-enabled' /etc/nginx/nginx.conf \
         || printf '\nstream {\n    include /etc/nginx/stream-enabled/*.conf;\n}\n' >> /etc/nginx/nginx.conf || return 1
@@ -1163,7 +1193,10 @@ setup_nginx_base() {
         sed -i '1i load_module /usr/lib/nginx/modules/ngx_stream_module.so;' /etc/nginx/nginx.conf || return 1
     fi
     fix_http_hash_size || return 1
-    rm -f /etc/nginx/sites-enabled/default
+    local default=/etc/nginx/sites-enabled/default
+    if [[ -L $default && $(readlink -f "$default") == /etc/nginx/sites-available/default ]]; then
+        rm -- "$default" || return 1
+    fi
 }
 
 # Блок location для gRPC/XHTTP-подключения за nginx (h2c к Xray на loopback)
@@ -1308,7 +1341,7 @@ nginx_socket_migrate() (
     for path in "${files[@]}"; do
         [[ ! -L "$path" ]] || return 1
         if [[ -e $path ]]; then
-            [[ -f $path ]] && cp -a --parents -- "$path" "$snapshot" || return 1
+            [[ -f $path ]] && (cd / && cp -a --parents -- "${path#/}" "$snapshot") || return 1
         fi
     done
     systemctl is-active --quiet nginx && active=y
@@ -1360,8 +1393,9 @@ apply_nginx() {
     ( nginx_transaction ) || die "Конфигурация Nginx не применена." "Nginx configuration was not applied."
 }
 
-nginx_transaction() {
-    local routes backup active=n
+nginx_transaction() (
+    local routes backup active=n interrupted=n
+    trap 'interrupted=y' HUP INT TERM
     routes=$(inbound_routes) || return 1
     validate_route_paths "$routes" || return 1
     local path
@@ -1371,10 +1405,22 @@ nginx_transaction() {
     backup=$(mktemp -d /etc/.xpro-nginx.XXXXXXXX) || return 1
     cp -a /etc/nginx "$backup/nginx" || return 1
     systemctl is-active --quiet nginx && active=y
-    # Вложенный процесс изолирует die и обработку ошибок генератора.
-    ( set -e; render_nginx )
-    local rc=$?
-    if (( rc != 0 )); then
+    # Keep the snapshot until both Nginx and the state file are committed.
+    local rc=0
+    (
+        trap 'exit 1' HUP TERM INT
+        if [[ ${1:-} == save_state ]]; then
+            if [[ $ADMIN_MODE == geo ]]; then
+                geoip_enable || exit 1
+            else
+                rm -f -- "$GEOIP_CONF" "$GEOIP_CRON" "$GEOIP_UPDATER" || exit 1
+            fi
+        fi
+        render_nginx || exit 1
+        if [[ ${1:-} == save_state ]]; then save_state || exit 1; fi
+    ) || rc=$?
+    trap '' HUP INT TERM
+    if (( rc != 0 )) || [[ $interrupted == y ]]; then
         mv /etc/nginx "$backup/rejected" && mv "$backup/nginx" /etc/nginx ||
             die "Ошибка восстановления: $backup" "Recovery failed: $backup"
         if [[ $active == y ]]; then
@@ -1387,7 +1433,7 @@ nginx_transaction() {
         return 1
     fi
     rm -rf -- "$backup"
-}
+)
 
 render_nginx() {
     nginx_runtime || return 1
@@ -1586,7 +1632,7 @@ EOF
     ln -sf "$NGX_CONF" /etc/nginx/sites-enabled/xpro.conf || return 1
 
     nginx -t || return 1
-    systemctl enable nginx >/dev/null 2>&1
+    systemctl enable nginx >/dev/null || return 1
     if systemctl is-active --quiet nginx; then
         systemctl reload nginx || return 1
     else
@@ -1597,7 +1643,7 @@ EOF
     # и nginx действительно слушает нужные порты. Иначе сразу говорим, что именно не так.
     systemctl is-active --quiet nginx || return 1
     local dump p miss=""
-    dump=$(nginx -T 2>/dev/null)
+    dump=$(nginx -T) || return 1
     grep -q '^# configuration file /etc/nginx/sites-enabled/xpro.conf:' <<<"$dump" \
         || miss+="$(L "конфиг сайтов не загружен" "the site config is not loaded"); "
     sleep 1
@@ -2147,6 +2193,8 @@ canonical_ip() {
 import ipaddress, sys
 try:
     text = sys.argv[1]
+    if '/' in text and not (text.split('/',1)[1].isascii() and text.split('/',1)[1].isdigit()):
+        raise ValueError
     addr = ipaddress.IPv4Network(text, strict=False) if '/' in text else ipaddress.IPv4Address(text)
     print(addr)
 except ValueError:
@@ -2165,7 +2213,7 @@ whitelist_list() {
 whitelist_add() { change_whitelist add "$1"; }
 
 change_whitelist() (
-    local op="$1" ip jail="/etc/fail2ban/jail.d/99-xpro-ignore.local"
+    local op="$1" ip
     ip=$(canonical_ip "$2") || { msg_wrn "Недопустимый IPv4/CIDR." "Invalid IPv4/CIDR."; return 1; }
     mkdir -p "$STATE_DIR" || return 1
     local work
@@ -2179,33 +2227,45 @@ change_whitelist() (
         grep -Fxq -- "$ip" "$work/old" || return 1
         awk -v ip="$ip" '$0 != ip' "$work/old" > "$work/new" || return 1
     fi
-    if [[ -f "$jail" ]]; then cp -p "$jail" "$work/jail" || return 1; fi
-    install -m 600 "$work/new" "$work/publish" && mv -fT "$work/publish" "$WHITELIST_FILE" || return 1
-    if sync_ignoreip "$jail" "$work/old" && geoip_reload; then
-        logger -t xpro_security -- "whitelist=$op" || :
-        msg_ok "Whitelist обновлён." "Whitelist updated."; return 0
+    if [[ $ADMIN_MODE == whitelist && ! -s "$work/new" ]]; then return 1; fi
+    if [[ $op == del && ( $ADMIN_MODE == geo || $ADMIN_MODE == whitelist ) ]]; then
+        check_admin_access "$work/new" || return 1
     fi
-    mv -fT "$work/old" "$WHITELIST_FILE" || return 1
-    if [[ -f "$work/jail" ]]; then cp -p "$work/jail" "$jail" || return 1
-    else rm -f -- "$jail" || return 1; fi
-    if systemctl is-active --quiet fail2ban; then fail2ban-client reload || return 1; fi
-    return 1
+    # Roll back both the file and its effective policy if interrupted.
+    trap 'rc=$?; trap "" HUP INT TERM
+        if ((rc)) && ! (mv -fT "$work/old" "$WHITELIST_FILE" && geoip_reload); then
+            echo "Recovery: $work" >&2
+        else rm -rf -- "$work"; fi' EXIT
+    trap 'exit 1' HUP INT TERM
+    mv -fT "$work/new" "$WHITELIST_FILE" && geoip_reload || return 1
+    msg_ok "Whitelist обновлён." "Whitelist updated."
 )
 
-sync_ignoreip() {
-    local jail="$1" ips tmp
-    [[ -f "$F2B_JAIL_LOCAL" ]] || return 0
-    local previous="$2" base_src="$F2B_JAIL_LOCAL" baseline
-    [[ -f "$jail" ]] && base_src="$jail"
-    baseline=$(awk '/^ignoreip[[:space:]]*=/ {sub(/^[^=]*=/,""); for(i=1;i<=NF;i++) print $i}' "$base_src") || return 1
-    ips=$( { printf '%s\n' '127.0.0.0/8' '::1'; server_ips; admin_ip; whitelist_list
-        awk 'FILENAME==ARGV[1] {old[$0]=1;next} !($0 in old)' "$previous" - <<< "$baseline"
-    } |
-        awk 'NF && !seen[$0]++' | paste -sd' ') || return 1
-    tmp=$(mktemp "${jail}.XXXXXXXX") || return 1
-    printf '[DEFAULT]\nignoreip = %s\n' "$ips" > "$tmp" && chmod 644 "$tmp" &&
-        mv -fT "$tmp" "$jail" && fail2ban-client -t || return 1
-    if systemctl is-active --quiet fail2ban; then fail2ban-client reload; fi
+check_admin_access() {
+    local peer
+    peer=$(admin_ip) || return 1
+    if python3 - "$peer" "$1" <<'PY'
+import ipaddress, pathlib, sys
+try:
+    ip = ipaddress.IPv4Address(sys.argv[1])
+    nets = pathlib.Path(sys.argv[2]).read_text().splitlines()
+    sys.exit(0 if any(ip in ipaddress.IPv4Network(n, strict=False) for n in nets if n) else 1)
+except (ValueError, FileNotFoundError):
+    sys.exit(1)
+PY
+    then return 0; fi
+    confirml "IP SSH не подтверждён в списке. Есть резервный доступ?" "SSH IP not verified in list. Do you have fallback access?" n
+}
+
+country_codes() {
+    python3 - "$1" <<'PY'
+import sys
+valid = set("""AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW""".split())
+codes = dict.fromkeys(sys.argv[1].upper().replace(',', ' ').split())
+if not codes or not valid.issuperset(codes):
+    sys.exit(1)
+print(*codes)
+PY
 }
 
 # Интерактивный ввод whitelist: текущий IP администратора + адреса зарубежных серверов
@@ -2225,19 +2285,8 @@ whitelist_ask() {
 }
 
 # Бесплатная база DB-IP Country Lite (CC BY 4.0), выпускается раз в месяц
-geoip_download_db() (
-    local ym tmp dir
-    dir=$(dirname "$GEOIP_DB")
-    mkdir -p "$dir" || return 1
-    if ! /usr/bin/python3 -c 'import maxminddb' 2>/dev/null; then
-        apt-get install -y python3-maxminddb || return 1
-    fi
-    tmp=$(mktemp -d "$dir/.mmdb.XXXXXXXX") || return 1
-    trap 'rm -rf -- "$tmp"' EXIT
-    for ym in "$(date +%Y-%m)" "$(date -d "$(date +%Y-%m-15) -1 month" +%Y-%m)"; do
-        wget --https-only -q -T 60 -O "$tmp/db.gz" "https://download.db-ip.com/free/dbip-country-lite-${ym}.mmdb.gz" &&
-            gzip -dc "$tmp/db.gz" > "$tmp/db" || continue
-        /usr/bin/python3 - "$tmp/db" <<'PY' || continue
+validate_mmdb() {
+    /usr/bin/python3 - "$1" <<'PY'
 import ipaddress, sys
 import maxminddb
 with maxminddb.open_database(sys.argv[1]) as db:
@@ -2251,15 +2300,47 @@ with maxminddb.open_database(sys.argv[1]) as db:
         data, prefix = db.get_with_prefix_len(address(pos))
         if not 0 <= prefix <= bits:
             sys.exit('Invalid network prefix')
-        if data is not None:
+        if data is not None and not isinstance(data, dict):
+            sys.exit('Invalid MMDB record')
+        # Some ranges only have traits or registered_country. Nginx maps
+        # those to XX and must never infer access from registration data.
+        if data and 'country' in data:
             code = data['country']['iso_code']
-            if not isinstance(code, str) or len(code) != 2:
+            if not isinstance(code, str) or len(code) != 2 or not code.isascii() or not code.isalpha() or not code.isupper():
                 sys.exit('Invalid country record')
             hits += 1
         pos += 1 << (bits - prefix)
     if not hits:
         sys.exit('Empty country database')
 PY
+}
+
+geoip_download_db() (
+    local rc result=OK
+    mkdir -p "$(dirname "$GEOIP_DB")" || return 1
+    rc=0
+    geoip_fetch || rc=$?
+    if ((rc)); then result=ERROR; fi
+    printf '%s %s\n' "$(date -u +%FT%TZ)" "$result" > "$GEOIP_DB.status" || return 1
+    return "$rc"
+)
+
+geoip_fetch() (
+    local ym tmp dir
+    dir=$(dirname "$GEOIP_DB")
+    mkdir -p "$dir" || return 1
+    if ! /usr/bin/python3 -c 'import maxminddb' 2>/dev/null; then
+        apt-get install -y python3-maxminddb || return 1
+    fi
+    tmp=$(mktemp -d "$dir/.mmdb.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    for ym in "$(date +%Y-%m)" "$(date -d "$(date +%Y-%m-15) -1 month" +%Y-%m)"; do
+        wget --https-only -t 2 -T 60 -nv -O "$tmp/db.gz" "https://download.db-ip.com/free/dbip-country-lite-${ym}.mmdb.gz" &&
+            gzip -dc "$tmp/db.gz" > "$tmp/db" || continue
+        validate_mmdb "$tmp/db" || continue
+        if [[ -s $GEOIP_DB ]] && validate_mmdb "$GEOIP_DB"; then
+            cp -p "$GEOIP_DB" "$tmp/prev" && mv -fT "$tmp/prev" "$GEOIP_DB.bak" || return 1
+        fi
         chmod 644 "$tmp/db" && mv -fT -- "$tmp/db" "$GEOIP_DB" || return 1
         return 0
     done
@@ -2269,8 +2350,11 @@ PY
 # Переменные nginx (контекст http). Сами по себе ничего не блокируют:
 # блокировка включается только строкой "if" внутри location панели и дашборда.
 geoip_write_conf() {
-    local ip trusted
+    local ip trusted country tmp
+    local -a countries
+    read -ra countries <<< "$GEOIP_ALLOW_COUNTRY"
     trusted=$(whitelist_list) || return 1
+    tmp=$(mktemp "$GEOIP_CONF.XXXXXXXX") || return 1
     {
         echo "# Сгенерировано xpro.sh — GeoIP для админ-панелей."
         echo "# Используется ТОЛЬКО в location панели 3x-ui и дашборда Fail2ban."
@@ -2292,9 +2376,12 @@ geoip_write_conf() {
         echo 'map "$xpro_whitelisted:$xpro_geo_country" $xpro_admin_allowed {'
         echo "    default 0;"
         echo '    "~^1:" 1;'
-        echo "    \"0:${GEOIP_ALLOW_COUNTRY}\" 1;"
+        for country in "${countries[@]}"; do printf '    "0:%s" 1;\n' "$country"; done
         echo "}"
-    } > "$GEOIP_CONF"
+    } > "$tmp" && chmod 644 "$tmp" && mv -fT "$tmp" "$GEOIP_CONF" || {
+        rm -f -- "$tmp"
+        return 1
+    }
 }
 
 # Подготовка GeoIP: модуль, база, переменные, автообновление. nginx применяет apply_nginx.
@@ -2303,8 +2390,9 @@ write_geoip_updater() {
     tmp=$(mktemp "${GEOIP_UPDATER}.XXXXXXXX") || return 1
     {
         printf '#!/bin/bash\nset -uo pipefail\nGEOIP_DB=%q\n' "$GEOIP_DB"
-        declare -f geoip_download_db
-        printf 'geoip_download_db\n'
+        declare -f validate_mmdb geoip_fetch geoip_download_db
+        printf 'exec 9>>/run/xpro.lock || exit 1\nflock -w 300 9 || exit 1\n'
+        printf 'printf "%%s\\n" "$$" > /run/xpro.lock || exit 1\ngeoip_download_db 9>&-\n'
     } > "$tmp" || return 1
     chmod 755 "$tmp" && mv -fT -- "$tmp" "$GEOIP_UPDATER"
 }
@@ -2312,28 +2400,25 @@ write_geoip_updater() {
 geoip_enable() {
     msg_inf "Настройка GeoIP-защиты админ-панелей..." "Setting up GeoIP protection for the admin panels..."
     export DEBIAN_FRONTEND=noninteractive
-    if ! apt-get install -y libnginx-mod-http-geoip2 python3-maxminddb >/dev/null 2>&1; then
+    if ! apt-get install -y libnginx-mod-http-geoip2 python3-maxminddb; then
         msg_wrn "Не удалось установить libnginx-mod-http-geoip2 — GeoIP не включён." "Failed to install libnginx-mod-http-geoip2 — GeoIP is not enabled."; return 1
     fi
-    if [[ ! -s "$GEOIP_DB" ]] && ! geoip_download_db; then
+    if ! { [[ -s "$GEOIP_DB" ]] && validate_mmdb "$GEOIP_DB"; } && ! geoip_download_db; then
         msg_wrn "Не удалось скачать базу DB-IP — GeoIP не включён." "Failed to download the DB-IP database — GeoIP is not enabled."; return 1
     fi
 
     geoip_write_conf || return 1
-    if ! nginx -t >/dev/null 2>&1; then
-        nginx -t
-        rm -f "$GEOIP_CONF"
+    if ! nginx -t; then
         msg_wrn "Nginx не принял конфигурацию GeoIP — защита не включена." "Nginx rejected the GeoIP configuration — protection is not enabled."; return 1
     fi
 
     # Ежемесячное обновление базы (nginx перечитывает её сам: auto_reload)
     write_geoip_updater || return 1
     printf 'SHELL=/bin/bash\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n17 4 3 * * root %s >/dev/null 2>&1\n' \
-        "$GEOIP_UPDATER" > "$GEOIP_CRON"
-    chmod 644 "$GEOIP_CRON"
+        "$GEOIP_UPDATER" > "$GEOIP_CRON" || return 1
+    chmod 644 "$GEOIP_CRON" || return 1
 
     GEOIP_ENABLED="y"; ADMIN_MODE=geo
-    msg_ok "GeoIP готов: панель и дашборд доступны только из ${GEOIP_ALLOW_COUNTRY} и с адресов whitelist." "GeoIP is ready: the panel and dashboard are reachable only from ${GEOIP_ALLOW_COUNTRY} and whitelisted addresses."
 }
 
 admin_mode_name() {
@@ -2346,24 +2431,59 @@ admin_mode_name() {
 }
 
 admin_mode() {
-    local previous="$ADMIN_MODE" was="$GEOIP_ENABLED" trusted
+    local trusted
     case "$1" in
-        standard|local) ;;
+        standard) ;;
+        local) confirml "SSH-туннель настроен?" "Is SSH forwarding configured?" n || return 1 ;;
         whitelist)
             trusted=$(whitelist_list) && [[ -n "$trusted" ]] ||
-                { msg_wrn "Сначала добавьте IP." "Add a trusted IP first."; return 1; } ;;
+                { msg_wrn "Сначала добавьте IP." "Add a trusted IP first."; return 1; }
+            check_admin_access "$WHITELIST_FILE" || return 1 ;;
+        geo) check_admin_access "$WHITELIST_FILE" || return 1 ;;
         *) return 1 ;;
     esac
-    ADMIN_MODE="$1"; GEOIP_ENABLED=n
-    if nginx_transaction && save_state; then
-        logger -t xpro_security -- "admin_mode=$ADMIN_MODE" || :
-        msg_ok "Режим: $(admin_mode_name)" "Mode: $(admin_mode_name)"
-        return 0
+    if ! admin_commit "$@"; then
+        msg_wrn "Ошибка применения режима." "Failed to apply mode."
+        return 1
     fi
-    ADMIN_MODE="$previous"; GEOIP_ENABLED="$was"
-    nginx_transaction || return 1
-    return 1
+    load_state || return 1
+    msg_ok "Режим: $(admin_mode_name)" "Mode: $(admin_mode_name)"
 }
+
+admin_commit() (
+    local work file
+    local -a files=("$GEOIP_CONF" "$GEOIP_UPDATER" "$GEOIP_CRON" "$GEOIP_DB" "$STATE_FILE")
+    work=$(mktemp -d "$STATE_DIR/.admin.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    for file in "${files[@]}"; do
+        [[ ! -L $file ]] || return 1
+        if [[ -e $file ]]; then cp -p -- "$file" "$work/${file##*/}" || return 1; fi
+    done
+    # shellcheck disable=SC2329
+    admin_restore() {
+        local failed=n tmp
+        for file in "${files[@]}"; do
+            if [[ -e "$work/${file##*/}" ]]; then
+                tmp=$(mktemp "$file.XXXXXXXX") && cp -p -- "$work/${file##*/}" "$tmp" &&
+                    mv -fT -- "$tmp" "$file" || failed=y
+            else
+                rm -f -- "$file" || failed=y
+            fi
+        done
+        [[ $failed == n ]] && nginx -t && systemctl reload nginx
+    }
+    trap 'rc=$?; trap "" HUP INT TERM
+        if ((rc == 0)) || admin_restore; then rm -rf -- "$work"
+        else msg_wrn "Не завершён откат: $work" "Recovery required: $work"; fi
+        exit "$rc"' EXIT
+    trap 'exit 1' HUP INT TERM
+    ADMIN_MODE="$1"; GEOIP_ENABLED=n
+    if [[ $1 == geo ]]; then
+        GEOIP_ALLOW_COUNTRY=$(country_codes "$2") || return 1
+        GEOIP_ENABLED=y
+    fi
+    nginx_transaction save_state
+)
 
 # Применить изменения whitelist к работающему nginx
 geoip_reload() {
@@ -2381,14 +2501,53 @@ geoip_reload() {
     fi
 }
 
+admin_config_valid() {
+    local site=/etc/nginx/sites-available/xpro.conf dump
+    systemctl is-active --quiet nginx && dump=$(nginx -T) &&
+        grep -Fq '# configuration file /etc/nginx/sites-enabled/xpro.conf:' <<<"$dump" || return 1
+    case "$ADMIN_MODE" in
+        geo)
+            grep -Fq 'if ($xpro_admin_allowed = 0)' "$site" && [[ -s $GEOIP_DB ]] &&
+                grep -Fq "# configuration file $GEOIP_CONF:" <<<"$dump" || return 1
+            local actual
+            actual=$(sed -nE 's/^[[:space:]]*"0:([A-Z]{2})" 1;$/\1/p' "$GEOIP_CONF" | paste -sd' ') || return 1
+            [[ $actual == "$GEOIP_ALLOW_COUNTRY" ]] ;;
+        whitelist) grep -Fq 'if ($xpro_explicit = 0)' "$site" ;;
+        local) grep -Fq 'if ($remote_addr != "unix:")' "$site" ;;
+        standard) ! grep -Eq 'xpro_admin_allowed|xpro_explicit|remote_addr != "unix:"' "$site" ;;
+        *) return 1 ;;
+    esac
+}
+
 geoip_status() {
+    local built
+    if [[ -s $GEOIP_DB ]] && built=$(/usr/bin/python3 - "$GEOIP_DB" <<'PY'
+import datetime, sys
+try:
+    import maxminddb
+    with maxminddb.open_database(sys.argv[1]) as db:
+        print(datetime.datetime.fromtimestamp(db.metadata().build_epoch, datetime.timezone.utc).date())
+except (ImportError, OSError, ValueError):
+    sys.exit(1)
+PY
+    ); then
+        say "  Дата сборки MMDB: $built" "  MMDB build date: $built"
+    fi
+    if [[ -f $GEOIP_DB.status ]]; then echo "  DB-IP: $(cat "$GEOIP_DB.status")"; fi
+    if [[ $INSTALLED == y ]]; then
+        if admin_config_valid; then
+            say "  Nginx работает, конфигурация проверена" "  Nginx running, configuration valid"
+        else
+            msg_wrn "Проверьте Nginx" "Check Nginx"
+        fi
+    fi
     echo "  $(L "Доступ администратора" "Admin access"): $(admin_mode_name)"
     if [[ $GEOIP_ENABLED == y ]]; then
-        say "  GeoIP-защита: ${ESC}[1;32mвключена${ESC}[0m (разрешена страна ${GEOIP_ALLOW_COUNTRY} + whitelist)" "  GeoIP protection: ${ESC}[1;32menabled${ESC}[0m (allowed country ${GEOIP_ALLOW_COUNTRY} + whitelist)"
+        say "  GeoIP в настройках: ${ESC}[1;32mвключена${ESC}[0m (разрешена страна ${GEOIP_ALLOW_COUNTRY} + whitelist)" "  GeoIP setting: ${ESC}[1;32menabled${ESC}[0m (allowed country ${GEOIP_ALLOW_COUNTRY} + whitelist)"
         [[ -f "$GEOIP_DB" ]] && say "  База: ${GEOIP_DB} от $(date -r "$GEOIP_DB" '+%d.%m.%Y')" \
                                     "  Database: ${GEOIP_DB}, dated $(date -r "$GEOIP_DB" '+%d.%m.%Y')"
     else
-        say "  GeoIP-защита: ${ESC}[1;33mвыключена${ESC}[0m" "  GeoIP protection: ${ESC}[1;33mdisabled${ESC}[0m"
+        say "  GeoIP в настройках: ${ESC}[1;33mвыключена${ESC}[0m" "  GeoIP setting: ${ESC}[1;33mdisabled${ESC}[0m"
     fi
     say "  Белый список:" "  Whitelist:"
     local list
@@ -2420,10 +2579,11 @@ action_geoip() {
             continue
         fi
         case "$c" in
-            1)  msg_wrn "Если вы сами не в ${GEOIP_ALLOW_COUNTRY} и вашего IP нет в whitelist — панель перестанет открываться." "If you are not in ${GEOIP_ALLOW_COUNTRY} yourself and your IP is not whitelisted, the panel will stop opening."
-                msg_wrn "Вернуть доступ можно будет по SSH: это меню, пункт [2]." "Access can be restored over SSH: this menu, item [2]."
+            1)  local codes
+                askl codes "Страны (RU, KZ)" "Countries (RU, KZ)" "$GEOIP_ALLOW_COUNTRY"
+                codes=$(country_codes "$codes") || { msg_wrn "Проверьте коды стран." "Check country codes."; continue; }
                 whitelist_ask
-                if geoip_enable; then apply_nginx && save_state && logger -t xpro_security -- admin_mode=geo; fi ;;
+                admin_mode geo "$codes" ;;
             2)  admin_mode standard ;;
             6)  admin_mode whitelist ;;
             7)  say "SSH: используйте /run/xpro-nginx/ssh/admin.sock (см. docs/SERVER_TEST.md)" "SSH target: /run/xpro-nginx/ssh/admin.sock (see docs/SERVER_TEST.md)"
@@ -2444,6 +2604,14 @@ action_geoip() {
 ###############################################################################
 # Принципы: логи Xray/3x-ui не подключаются; баны точечные (multiport);
 # порт 443 (VPN) не банится никогда; вместо recidive — bantime.increment.
+remove_xpro_jails() {
+    local conf
+    for conf in "$F2B_JAIL_LOCAL" /etc/fail2ban/jail.d/90-xpro.local; do
+        if [[ -f $conf ]] && grep -Fxq '# Сгенерировано xpro.sh' "$conf"; then rm -- "$conf" || return 1; fi
+    done
+    if systemctl is-active --quiet fail2ban; then fail2ban-client -t && fail2ban-client reload || return 1; fi
+}
+
 f2b_install() {
     msg_inf "Установка и настройка Fail2ban..." "Installing and configuring Fail2ban..."
     export DEBIAN_FRONTEND=noninteractive
@@ -2475,11 +2643,23 @@ f2b_install() {
         ssh_logpath="journalmatch = _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + _COMM=sshd + _COMM=sshd-session"
     fi
 
-    # Никогда не банить: localhost, сам сервер, текущий администратор, whitelist
+    # Никогда не банить: localhost, сам сервер, текущий администратор
     cip=$(admin_ip)
-    ignoreip=$( { echo "127.0.0.0/8"; echo "::1"; server_ips; [[ "$cip" =~ $IP_RE ]] && echo "$cip"; whitelist_list; } \
+    ignoreip=$( { echo "127.0.0.0/8"; echo "::1"; server_ips; if [[ "$cip" =~ $IP_RE ]]; then echo "$cip"; fi; } \
                 | awk 'NF && !seen[$0]++' | paste -sd' ')
 
+    local filter
+    for filter in /etc/fail2ban/filter.d/{nginx-scanners,nginx-4xx-flood}.conf; do
+        if [[ -e $filter ]] && ! grep -Fxq '# Managed by xpro.sh' "$filter"; then
+            msg_wrn "Чужой фильтр сохранён: $filter" "Unmanaged filter preserved: $filter"
+            return 1
+        fi
+    done
+    local F2B_JAIL_LOCAL="$F2B_JAIL_LOCAL"
+    if [[ -e $F2B_JAIL_LOCAL ]] && ! grep -Fxq '# Сгенерировано xpro.sh' "$F2B_JAIL_LOCAL"; then
+        F2B_JAIL_LOCAL=/etc/fail2ban/jail.d/90-xpro.local
+        [[ ! -e $F2B_JAIL_LOCAL ]] || grep -Fxq '# Сгенерировано xpro.sh' "$F2B_JAIL_LOCAL" || return 1
+    fi
     # Сканеры: обращения к путям, которых на сайте-заглушке быть не может
     cat > /etc/fail2ban/filter.d/nginx-scanners.conf <<'EOF'
 # Managed by xpro.sh
@@ -2499,7 +2679,7 @@ failregex = ^<HOST> \S+ \S+ \[[^\]]*\] "[^"]*" (?:400|401|403|404|405|444)\s
 ignoreregex = "(?:GET|HEAD) /(?:favicon\.ico|robots\.txt|sitemap\.xml|apple-touch-icon\S*|\.well-known/)\S* HTTP/
 EOF
 
-    [[ -f "$F2B_JAIL_LOCAL" ]] && cp -a "$F2B_JAIL_LOCAL" "${F2B_JAIL_LOCAL}.bak"
+    if [[ -f "$F2B_JAIL_LOCAL" ]]; then cp -a "$F2B_JAIL_LOCAL" "$F2B_JAIL_LOCAL.bak" || return 1; fi
     # Nginx-джейлы добавляем, только если nginx установлен: без его лога Fail2ban не запустится
     local with_nginx=n
     if command -v nginx >/dev/null 2>&1 && [[ -d /var/log/nginx ]]; then
@@ -2693,11 +2873,15 @@ dash_upgrade() (
     for path in "${files[@]}"; do
         [[ ! -L "$path" ]] || return 1
         if [[ -e "$path" ]]; then
-            [[ -f "$path" ]] && cp -a --parents -- "$path" "$snapshot" || return 1
+            [[ -f "$path" ]] && (cd / && cp -a --parents -- "${path#/}" "$snapshot") || return 1
         fi
     done
     systemctl is-active --quiet xpro-dashboard && running=y
-    systemctl is-enabled --quiet xpro-dashboard && enabled=y
+    if [[ -f /etc/systemd/system/xpro-dashboard.service ]]; then
+        local unit_state
+        unit_state=$(systemctl is-enabled xpro-dashboard.service) || [[ $unit_state == disabled ]] || return 1
+        case "$unit_state" in enabled|enabled-runtime) enabled=y ;; disabled) ;; *) return 1 ;; esac
+    fi
     trap 'rc=$?; if (( rc == 0 )) || dash_restore; then rm -rf -- "$snapshot"; else echo "Recovery required: $snapshot" >&2; fi; exit "$rc"' EXIT
     trap 'exit 130' INT TERM HUP
     if [[ ${1:-} == install ]]; then dash_write_htpasswd || return 1; fi
@@ -2738,7 +2922,7 @@ dash_publish() (
     mkdir -p "$DASH_ROOT/assets" || return 1
     tmp=$(mktemp -d) || return 1
     trap 'rm -rf -- "$tmp"' EXIT
-    if ! printf '%s  %s\n' "$digest" "$asset" | sha256sum --status -c -; then
+    if [[ ! -f $asset ]] || ! printf '%s  %s\n' "$digest" "$asset" | sha256sum --status -c -; then
         curl --proto '=https' --proto-redir '=https' -fsSL --max-time 120 \
             https://raw.githubusercontent.com/apache/echarts/5.6.0/dist/echarts.min.js -o "$tmp/echarts" &&
             printf '%s  %s\n' "$digest" "$tmp/echarts" | sha256sum --status -c - &&
@@ -2924,14 +3108,14 @@ dash_selftest() {
 # Перевод дашборда на английский. Файлы дашборда пишутся на русском, а при английском
 # интерфейсе фразы заменяются по списку "русский|английский" (длинные фразы — раньше коротких).
 dash_remove_service() {
-    systemctl disable --now xpro-dashboard.service 2>/dev/null || true
+    if [[ -f /etc/systemd/system/xpro-dashboard.service ]]; then systemctl disable --now xpro-dashboard.service || return 1; fi
     rm -f /etc/systemd/system/xpro-dashboard.service
     rm -rf /usr/local/lib/xpro-dashboard
     systemctl daemon-reload
 }
 
 dash_remove_files() {
-    dash_remove_service
+    dash_remove_service || return 1
     rm -f "$DASH_NGINX_CONF" "$DASH_HTPASSWD" "$DASH_GEN" "$DASH_CRON" /run/f2b-dash.lock \
           /var/log/nginx/f2b-dash.access.log* /var/log/nginx/f2b-dash.error.log*
     rm -rf "$DASH_ROOT"
@@ -3553,7 +3737,7 @@ action_f2b() {
         say "  [1] Установить / обновить Fail2ban и дашборд" "  [1] Install / update Fail2ban and the dashboard"
         say "  [2] Сменить логин и пароль дашборда" "  [2] Change the dashboard login and password"
         say "  [3] Удалить дашборд (Fail2ban остаётся)" "  [3] Remove the dashboard (Fail2ban stays)"
-        say "  [4] Удалить Fail2ban и дашборд" "  [4] Remove Fail2ban and the dashboard"
+        say "  [4] Удалить правила Xpro и дашборд" "  [4] Remove Xpro jails and dashboard"
         say "  [5] Установить / обновить только Fail2ban (без дашборда)" "  [5] Install / update Fail2ban only (no dashboard)"
         say "  [0] Назад" "  [0] Back"
         read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || input_closed
@@ -3577,12 +3761,10 @@ action_f2b() {
             3)  confirml "Удалить дашборд Fail2ban?" "Remove the Fail2ban dashboard?" n || continue
                 dash_remove_files; apply_nginx && save_state
                 msg_ok "Дашборд удалён." "Dashboard removed." ;;
-            4)  confirml "Удалить Fail2ban вместе с дашбордом?" "Remove Fail2ban together with the dashboard?" n || continue
+            4)  confirml "Удалить правила Xpro и дашборд?" "Remove Xpro jails and dashboard?" n || continue
                 if [[ $INSTALLED == y ]]; then dash_remove_files; apply_nginx && save_state; fi
-                systemctl stop fail2ban 2>/dev/null
-                apt-get purge -y fail2ban >/dev/null 2>&1
-                rm -rf /etc/fail2ban
-                msg_ok "Fail2ban и дашборд удалены." "Fail2ban and the dashboard removed." ;;
+                remove_xpro_jails || return 1
+                msg_ok "Правила Xpro и дашборд удалены. Пакет Fail2ban сохранён." "Xpro jails and dashboard removed. Fail2ban package retained." ;;
             0)  return ;;
             *)  msg_wrn "Нет такого пункта." "No such item." ;;
         esac
@@ -3639,7 +3821,7 @@ collect_install_settings() {
     # Старая база (если есть) будет удалена, поэтому её порты и SNI занятыми не считаем
     USED_PORTS=(22 80 443 "$WWW_PORT" "$TARGET_PORT" "$DASH_PORT" 63035 "$FB_H1_PORT" "$FB_H2_PORT"); USED_SNI=()
     PORT80_MODE="open"
-    F2B_PATH=""; GEOIP_ENABLED="n"; ADMIN_MODE=standard
+    F2B_PATH=""; GEOIP_ENABLED="n"; ADMIN_MODE=standard; GEOIP_ALLOW_COUNTRY=RU
     PANEL_PORT=$(gen_free_port); USED_PORTS+=("$PANEL_PORT")
     SUB_PORT=$(gen_free_port);   USED_PORTS+=("$SUB_PORT")
     PANEL_PATH=$(gen_random_string 14)
@@ -3674,6 +3856,7 @@ collect_install_settings() {
         msg_wrn "Панель и дашборд будут открываться только из ${GEOIP_ALLOW_COUNTRY} и с адресов whitelist." "The panel and dashboard will open only from ${GEOIP_ALLOW_COUNTRY} and whitelisted addresses."
         msg_wrn "VPN-подключения и подписки это не затрагивает — они доступны из любой страны." "VPN connections and subscriptions are not affected — they are reachable from any country."
         whitelist_ask
+        check_admin_access "$WHITELIST_FILE" || INSTALL_GEOIP=n
     fi
 }
 
@@ -3706,7 +3889,7 @@ check_dns() {
 }
 
 # UFW: только SSH, 80, 443. Панель, подписка и inbounds — на loopback за nginx.
-# Старые правила сбрасываются (ufw сам делает их бэкап в /etc/ufw).
+# Сохраняем существующие правила и политики UFW.
 ssh_access_ports() {
     local listeners sessions ports address port extra configured
     listeners=$(ss -H -ltnp) || return 1
@@ -3738,24 +3921,24 @@ setup_firewall() {
     local ssh_ports p
     ssh_ports=$(ssh_access_ports) || die "Порт SSH не подтверждён. UFW не изменён." "Cannot confirm SSH port. UFW unchanged."
 
-    # Только IPv4: ufw не создаёт правила (v6) и блокирует весь входящий IPv6
-    sed -i -E 's/^IPV6=.*/IPV6=no/' /etc/default/ufw
-
-    ufw --force reset >/dev/null
-    ufw default deny incoming  >/dev/null
-    ufw default allow outgoing >/dev/null
-    for p in $ssh_ports; do
-        ufw allow "${p}/tcp" >/dev/null || die "UFW: ошибка разрешения SSH $p." "UFW failed to allow SSH $p."
-        [[ "$p" != "22" ]] && msg_wrn "SSH слушает нестандартный порт ${p} — он оставлен открытым." "SSH listens on a non-standard port ${p} — it is left open."
-    done
-    [[ $PORT80_MODE != closed ]] && ufw allow 80/tcp >/dev/null
-    ufw allow 443/tcp >/dev/null
-    ufw --force enable >/dev/null || die "Не удалось включить UFW." "Failed to enable UFW."
-    if [[ $PORT80_MODE == closed ]]; then
-        msg_ok "UFW: добавлены правила для SSH(${ssh_ports//$'\n'/,}) и 443; порт 80 закрыт." "UFW: added rules for SSH(${ssh_ports//$'\n'/,}) and 443; port 80 is closed."
-    else
-        msg_ok "UFW: добавлены правила для SSH(${ssh_ports//$'\n'/,}), 80, 443." "UFW: added rules for SSH(${ssh_ports//$'\n'/,}), 80 and 443."
+    # Preserve existing rules, IPv6 policy and administrator-defined defaults.
+    local status
+    status=$(LC_ALL=C ufw status) || die "Ошибка UFW." "Cannot read UFW status."
+    if [[ $status == "Status: inactive"* ]]; then
+        for p in $ssh_ports; do
+            ufw allow "${p}/tcp" >/dev/null || die "UFW: ошибка разрешения SSH $p." "UFW failed to allow SSH $p."
+        done
+    elif [[ $status != "Status: active"* ]]; then
+        die "Неизвестный статус UFW." "Unknown UFW status."
     fi
+    if [[ $PORT80_MODE != closed ]]; then
+        ufw allow 80/tcp >/dev/null || die "Ошибка UFW: 80" "UFW failed: 80"
+    fi
+    ufw allow 443/tcp >/dev/null || die "Ошибка UFW: 443" "UFW failed: 443"
+    if [[ $status == "Status: inactive"* ]]; then
+        ufw --force enable >/dev/null || die "Не удалось включить UFW." "Failed to enable UFW."
+    fi
+    msg_ok "UFW: правила сохранены. Проверьте ufw status." "UFW: existing rules retained. Check ufw status."
 }
 
 _arch() {
@@ -3854,24 +4037,35 @@ prepare_panel() {
         [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && "$size" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
     else
         meta=$(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 8 --max-time 30 \
-            https://api.github.com/repos/MHSanaei/3x-ui/releases/latest) || return 1
-        tag=$(jq -er '.tag_name' <<< "$meta") || return 1
+            https://api.github.com/repos/MHSanaei/3x-ui/releases/tags/v3.13.0) || return 1
+        tag=$(jq -er 'select(.draft == false and .prerelease == false and .tag_name == "v3.13.0") | .tag_name' <<< "$meta") || return 1
         asset=$(jq -ce --arg name "x-ui-linux-$arch.tar.gz" \
             '[.assets[] | select(.name == $name)] | select(length == 1) | .[0]' <<< "$meta") || return 1
         digest=$(jq -er '.digest | select(type=="string" and test("^sha256:[0-9a-f]{64}$"))' <<< "$asset") ||
             { msg_wrn "GitHub не вернул SHA-256." "GitHub did not return SHA-256."; return 1; }
         size=$(jq -er '.size | select(type=="number" and . > 0 and . == floor)' <<< "$asset") || return 1
     fi
-    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || return 1
+    [[ $tag == v3.13.0 ]] || return 1
     download_xui "$tag" "$arch" "$stage/archive" "${digest#sha256:}" "$size" || return 1
-    python3 - "$stage/archive" <<'ARCHIVE' || return 1
+    python3 - "$stage/archive" "$arch" <<'ARCHIVE' || return 1
 import sys, tarfile
 from pathlib import PurePosixPath
 with tarfile.open(sys.argv[1], 'r:gz') as archive:
+    members = set()
     for entry in archive:
         parts = PurePosixPath(entry.name).parts
+        if parts in members:
+            raise SystemExit('Duplicate archive entry')
+        members.add(parts)
         if not parts or parts[0] != 'x-ui' or '..' in parts or not (entry.isdir() or entry.isfile()):
             raise SystemExit('Unexpected 3x-ui archive member')
+    arch = sys.argv[2]
+    machine = dict(amd64=62, arm64=183, s390x=22, armv5=40, armv6=40, armv7=40).get(arch, 3 if arch=='386' else None)
+    for name in ('x-ui/x-ui', 'x-ui/bin/xray-linux-' + arch):
+        with archive.extractfile(name) as binary:
+            header = binary.read(20)
+        if len(header)!=20 or header[:4]!=b'\x7fELF' or int.from_bytes(header[18:20], 'big' if arch=='s390x' else 'little') != machine:
+            raise SystemExit('Unexpected binary architecture')
 ARCHIVE
     tar --no-same-owner --no-same-permissions -xzf "$stage/archive" -C "$stage" || return 1
     rm -f -- "$stage/archive"
@@ -3882,10 +4076,18 @@ ARCHIVE
     if [[ "$arch" =~ ^armv[567]$ && -f "$tree/bin/xray-linux-$arch" ]]; then
         mv "$tree/bin/xray-linux-$arch" "$tree/bin/xray-linux-arm" || return 1
     fi
-    "$tree/x-ui" -v >/dev/null || return 1
+    local version core core_arch="$arch"
+    [[ $arch =~ ^armv[567]$ ]] && core_arch=arm
+    version=$("$tree/x-ui" -v) || return 1
+    [[ ${version#v} == "${tag#v}" ]] || return 1
+    if [[ $tag == v3.13.0 ]]; then
+        core=$("$tree/bin/xray-linux-${core_arch}" version) || return 1
+        [[ $core == "Xray 26.12.22 "* ]] || return 1
+    fi
     cp "$tree/$unit" "$stage/unit" || return 1
-    if ! curl --proto '=https' --proto-redir '=https' -fsSL --max-time 30 -o "$stage/menu" \
-        "https://raw.githubusercontent.com/MHSanaei/3x-ui/$tag/x-ui.sh" || ! bash -n "$stage/menu"; then
+    if [[ -f "$tree/x-ui.sh" ]] && bash -n "$tree/x-ui.sh"; then
+        cp -- "$tree/x-ui.sh" "$stage/menu" || return 1
+    else
         rm -f "$stage/menu"
         msg_wrn "Штатное меню не обновлено." "Stock menu was not updated."
     fi
@@ -3957,7 +4159,8 @@ begin_change() {
 
 finish_change() {
     local rc="$1" path
-    trap - EXIT INT TERM HUP
+    trap - EXIT
+    trap '' INT TERM HUP
     if (( rc != 0 )); then
         trap 'msg_wrn "Откат не завершён. Сохранены файлы: $change_dir ${release_stage:-}" "Rollback incomplete. Files retained: $change_dir ${release_stage:-}"' EXIT
         msg_wrn "Восстановление из $change_dir" "Restoring from $change_dir"
@@ -4247,7 +4450,7 @@ show_results() {
         say "┌─ Панель 3x-ui" "┌─ 3x-ui panel"
         say "│  Ссылка:  https://${MAIN_DOMAIN}/${PANEL_PATH}/" "│  Link:      https://${MAIN_DOMAIN}/${PANEL_PATH}/"
         say "│  Логин:   ${PANEL_USER}" "│  Login:     ${PANEL_USER}"
-        echo "$(L "│  Пароль:  " "│  Password:  ")${PANEL_PASS}"   # без echo -e: в пароле могут быть обратные слэши
+        say "│  Пароль в файл не записан." "│  Password is not saved to disk."
         if [[ -n "$F2B_PATH" ]]; then
             say "├─ Дашборд Fail2ban" "├─ Fail2ban dashboard"
             say "│  Ссылка:  https://${MAIN_DOMAIN}/${F2B_PATH}/" "│  Link:      https://${MAIN_DOMAIN}/${F2B_PATH}/"
@@ -4269,9 +4472,9 @@ show_results() {
             say "   Fail2ban: не установлен" "   Fail2ban: not installed"
         fi
         if [[ $PORT80_MODE == closed ]]; then
-            say "   VPN и подписки доступны из любой страны, в UFW добавлены правила для SSH и 443 (порт 80 закрыт)." "   VPN and subscriptions are reachable from any country; UFW rules added for SSH and 443 (port 80 is closed)."
+            say "   VPN и подписки доступны из любой страны, проверьте правила UFW для SSH и 443." "   VPN and subscriptions are reachable from any country; check UFW rules for SSH and 443."
         else
-            say "   VPN и подписки доступны из любой страны, в UFW добавлены правила для SSH, 80 и 443." "   VPN and subscriptions are reachable from any country; UFW rules added for SSH, 80 and 443."
+            say "   VPN и подписки доступны из любой страны, проверьте правила UFW для SSH, 80 и 443." "   VPN and subscriptions are reachable from any country; check UFW rules for SSH, 80 and 443."
         fi
         echo
         say "Подключения:" "Connections:"
@@ -4279,9 +4482,10 @@ show_results() {
         echo
         say "Клиентов добавьте в панели (для VLESS TCP+Reality выберите flow xtls-rprx-vision)." "Add clients in the panel (for VLESS TCP+Reality choose flow xtls-rprx-vision)."
         echo "══════════════════════════════════════════════════════════════════"
-    } | (umask 077; tee "$SUMMARY_FILE")
+    } | (umask 077; tee "$SUMMARY_FILE") || return 1
+    printf '%s%s\n' "$(L "Пароль панели (сохраните сейчас): " "Panel password (save it now): ")" "$PANEL_PASS" > /dev/tty || return 1
     if [[ -n "$F2B_PATH" ]]; then
-        echo "$(L "Пароль дашборда (сохраните сейчас): " "Dashboard password (save it now): ")${DASH_PASS}"
+        echo "$(L "Пароль дашборда (сохраните сейчас): " "Dashboard password (save it now): ")${DASH_PASS}" > /dev/tty
     fi
     chmod 600 "$SUMMARY_FILE"
     msg_ok "Сводка сохранена в ${SUMMARY_FILE}" "Summary saved to ${SUMMARY_FILE}"
@@ -4636,7 +4840,7 @@ action_modify() (
 
     # Смена протокола делает прежних клиентов недействительными (UUID ≠ пароль Trojan/SS)
     if [[ "$V_PROTO" != "$old_proto" ]]; then
-        msg_wrn "Протокол меняется (${old_proto} → ${V_PROTO}): клиенты этого подключения будут удалены." "The protocol changes (${old_proto} → ${V_PROTO}): the clients of this connection will be removed."
+        msg_wrn "Протокол меняется (${old_proto} → ${V_PROTO}): при наличии клиентов создайте отдельное подключение." "The protocol changes (${old_proto} → ${V_PROTO}): create a separate inbound if clients are attached."
         confirml "Продолжить?" "Continue?" n || return
         settings=$(build_settings "$V_PROTO")
     else
@@ -4648,6 +4852,9 @@ action_modify() (
     settings=$(settings_with_fallbacks "$settings" "$V_SEC" "$old_sec")
 
     begin_change inbound || return 1
+    if [[ $V_SEC == reality ]]; then
+        msg_wrn "REALITY: обновите клиенты без поддержки X25519MLKEM768." "REALITY: update clients that lack X25519MLKEM768 support."
+    fi
     if needs_sni "$V_SEC"; then
         if [[ -n "$old_sni" ]]; then
             sni="$old_sni"                      # домен (и ключи Reality, если они были) остаются прежними
@@ -4684,15 +4891,24 @@ action_modify() (
     validate_candidate "$id" || return 1
     systemctl stop x-ui || return 1
     backup_db "$change_dir/db" || return 1
-    local hosts fallbacks traffic=""
+    local hosts fallbacks
     hosts=""
     if [[ "$keep_xhttp" != y ]]; then
-        hosts=$(set_host "$id" "$V_SEC" "$sni" "$V_NET") || return 1
+        hosts=$(set_host "$id" "$V_SEC" "$sni" "$V_NET" "$old_sni") || return 1
     fi
     fallbacks=$(set_fallback_rows "$id" "$V_SEC" "$old_sec") || return 1
-    [[ "$V_PROTO" == "$old_proto" ]] || traffic="DELETE FROM client_traffics WHERE inbound_id=$id;"
+    if [[ "$V_PROTO" != "$old_proto" ]]; then
+        local linked
+        for linked in client_inbounds client_traffics; do
+            if has_table "$linked"; then
+                [[ $(sqlite3 -readonly -bail "$XUIDB" "SELECT count(*) FROM $linked WHERE inbound_id=$id;") == 0 ]] ||
+                    { msg_wrn "Сохраните клиентов и статистику: создайте новое подключение." "Create a separate inbound to keep clients and usage."; return 1; }
+            fi
+        done
+        jq -e '(.settings | fromjson | .clients // []) | length == 0' <<<"$row" >/dev/null || return 1
+    fi
     db_tx "UPDATE inbounds SET protocol='$V_PROTO', settings='$(sq "$settings")',
-        stream_settings='$(sq "$STREAM_JSON")' WHERE id=$id; $traffic $hosts $fallbacks" || return 1
+        stream_settings='$(sq "$STREAM_JSON")' WHERE id=$id; $hosts $fallbacks" || return 1
 
     apply_nginx
     restart_xui
@@ -4704,8 +4920,8 @@ action_modify() (
 # [4] ПОЛНОЕ УДАЛЕНИЕ
 ###############################################################################
 action_uninstall() {
-    msg_wrn "Будут удалены: 3x-ui с базой (все подключения и клиенты), nginx со всеми конфигами," "Will be removed: 3x-ui with its database (all connections and clients), nginx with all configs,"
-    msg_wrn "сайт-заглушка, Fail2ban с дашбордом и GeoIP-защита." "the decoy site, Fail2ban with the dashboard and GeoIP protection."
+    msg_wrn "Будут удалены 3x-ui с базой и файлы Xpro. Общие пакеты Nginx и Fail2ban останутся." \
+            "3x-ui, its database and Xpro files will be removed. Shared Nginx and Fail2ban packages will remain."
     confirm_danger "Удаление необратимо: восстановить клиентов и настройки будет нельзя." \
                    "The removal cannot be undone: clients and settings cannot be restored." || return
 
@@ -4714,21 +4930,22 @@ action_uninstall() {
     rm -rf "$XUI_DIR" /etc/x-ui /usr/bin/x-ui /etc/systemd/system/x-ui.service
     systemctl daemon-reload
 
-    systemctl stop nginx 2>/dev/null || true
-    apt-get purge -y 'nginx*' 'libnginx-mod-*' >/dev/null 2>&1 || true
-    rm -f -- "$NGINX_RUNTIME_UNIT"
-    systemctl daemon-reload
-    rm -rf /etc/nginx /var/www/html "$SITES_ROOT"
-
-    # Fail2ban, дашборд, GeoIP (конфиги nginx уже удалены вместе с /etc/nginx)
-    systemctl stop fail2ban 2>/dev/null || true
-    apt-get purge -y fail2ban >/dev/null 2>&1 || true
-    rm -rf /etc/fail2ban "$DASH_ROOT"
-    dash_remove_service
-    rm -f "$DASH_GEN" "$DASH_CRON" "$GEOIP_UPDATER" "$GEOIP_CRON" "$GEOIP_DB" /run/f2b-dash.lock
+    local site=/etc/nginx/sites-available/xpro.conf link=/etc/nginx/sites-enabled/xpro.conf
+    if [[ -L $link && $(readlink -f "$link") == "$site" ]]; then rm -- "$link" || return 1; fi
+    local conf
+    for conf in "$site" /etc/nginx/stream-enabled/stream.conf "$GEOIP_CONF"; do
+        if [[ -f $conf ]] && grep -Fq '# Сгенерировано xpro.sh' "$conf"; then rm -- "$conf" || return 1; fi
+    done
+    rm -f -- "$NGINX_RUNTIME_UNIT" /etc/nginx/conf.d/xpro-acme.conf || return 1
+    dash_remove_files || return 1
+    systemctl daemon-reload || return 1
+    if systemctl is-active --quiet nginx; then nginx -t && systemctl reload nginx || return 1; fi
+    rm -rf -- "$SITES_ROOT" || return 1
+    remove_xpro_jails || return 1
+    rm -f "$GEOIP_UPDATER" "$GEOIP_CRON" "$GEOIP_DB" "$GEOIP_DB.bak" "$GEOIP_DB.status" || return 1
 
     # Шифрованный DNS: возвращаем прежние настройки, пока копия resolv.conf ещё лежит в папке состояния
-    llmnr_restore || msg_wrn "Проверьте настройки LLMNR и DNS." "Check LLMNR and DNS settings."
+    llmnr_restore uninstall || msg_wrn "Проверьте настройки LLMNR и DNS." "Check LLMNR and DNS settings."
     [[ -f "$DOT_CONF" ]] && dot_disable
 
     rm -rf "$STATE_DIR"
@@ -4741,17 +4958,8 @@ action_uninstall() {
     sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 \
                net.ipv6.conf.lo.disable_ipv6=0 2>/dev/null || true
 
-    # У Let's Encrypt лимит выпусков на домен, поэтому сертификаты по умолчанию остаются
-    if confirml "Удалить также certbot и все сертификаты Let's Encrypt (/etc/letsencrypt)?" "Also remove certbot and all Let's Encrypt certificates (/etc/letsencrypt)?" n; then
-        apt-get purge -y certbot >/dev/null 2>&1 || true
-        rm -rf /etc/letsencrypt /var/lib/letsencrypt /var/log/letsencrypt
-    fi
-    if confirml "Сбросить и выключить UFW (сервер останется без фаервола)?" "Reset and disable UFW (the server will be left without a firewall)?" n; then
-        ufw --force reset >/dev/null 2>&1 || true
-        ufw disable >/dev/null 2>&1 || true
-    fi
-    apt-get autoremove -y >/dev/null 2>&1 || true
-    msg_ok "3x-ui и nginx удалены." "3x-ui and nginx removed."
+    msg_ok "3x-ui и файлы Xpro удалены. Сертификаты и правила UFW сохранены." \
+           "3x-ui and Xpro files removed. Certificates and UFW rules retained."
 
     if confirml "Удалить и сам скрипт ($0) вместе с командой xpro?" "Remove the script itself ($0) together with the xpro command?" n; then
         rm -f -- "$0" "$XPRO_BIN" "${XPRO_BIN}.bak" "$LANG_FILE"
@@ -4865,7 +5073,7 @@ API_BODY=""; API_CODE=""
 
 api_new_token() {
     local out tok
-    out=$("$XUI_DIR/x-ui" setting -getApiToken -tokenName xpro 2>&1)
+    out=$("$XUI_DIR/x-ui" setting -getApiToken -tokenName xpro 2>&1) || return 1
     tok=$(sed -nE 's/^apiToken:[[:space:]]*//p' <<<"$out" | tail -1)
     [[ -n "$tok" && "$tok" != *[[:cntrl:]]* ]] || return 1
     mkdir -p "$STATE_DIR" || return 1
@@ -5276,13 +5484,13 @@ action_panel_auth() {
         say "Панель 3x-ui — обновлено $(date '+%d.%m.%Y %H:%M')" "3x-ui panel — updated $(date '+%d.%m.%Y %H:%M')"
         say "  Ссылка:  https://${MAIN_DOMAIN}/${PANEL_PATH}/" "  Link:      https://${MAIN_DOMAIN}/${PANEL_PATH}/"
         say "  Логин:   ${user}" "  Login:     ${user}"
-        echo "$(L "  Пароль:  " "  Password:  ")${pass}"
+        say "  Пароль в файл не записан." "  Password is not saved to disk."
     } | (umask 077; cat >> "$SUMMARY_FILE") || return 1
     chmod 600 "$SUMMARY_FILE"
 
     msg_ok "Логин и пароль панели изменены." "The panel login and password were changed."
     say "  Логин:  ${user}" "  Login:    ${user}"
-    echo "$(L "  Пароль: " "  Password: ")${pass}"
+    echo "$(L "  Пароль: " "  Password: ")${pass}" > /dev/tty
     say "  Двухфакторная авторизация, если она включена, осталась как была. Открытые сессии панели попросят войти заново." \
         "  Two-factor authentication, if enabled, is unchanged. Open panel sessions will ask to sign in again."
 }
@@ -5312,7 +5520,7 @@ action_settings() {
         say "  [13] Язык / Language"
         say "  ── Опасная зона ──" "  ── Danger zone ──"
         [[ $INSTALLED == y ]] && say "  ${ESC}[1;31m[14]${ESC}[0m Переустановить 3x-ui с нуля (база будет удалена)" "  ${ESC}[1;31m[14]${ESC}[0m Reinstall 3x-ui from scratch (the database will be deleted)"
-        say "  ${ESC}[1;31m[15]${ESC}[0m Полное удаление всего" "  ${ESC}[1;31m[15]${ESC}[0m Full removal of everything"
+        say "  ${ESC}[1;31m[15]${ESC}[0m Удалить Xpro и базу 3x-ui" "  ${ESC}[1;31m[15]${ESC}[0m Remove Xpro and the 3x-ui database"
         say "  [0] Назад" "  [0] Back"
         read -rp "$(L "  Выберите пункт: " "  Choose an item: ")" c || return
         c="${c//[[:space:]]/}"
@@ -5840,13 +6048,26 @@ update_system() {
 }
 
 # Обновление самой панели: заменяются только программы в /usr/local/x-ui, база остаётся на месте
+local_inbound_scope() {
+    local columns
+    columns=$(sqlite3 -readonly -bail "$XUIDB" "SELECT name FROM pragma_table_info('inbounds');") || return 1
+    if grep -Fxq node_id <<< "$columns"; then printf '%s' 'AND COALESCE(node_id,0)=0'; fi
+}
+
 update_panel() (
     [[ -f "$XUIDB" ]] || { msg_wrn "3x-ui не установлена." "3x-ui is not installed."; return; }
     say "  Сейчас: $("$XUI_DIR/x-ui" -v 2>/dev/null | head -1)" "  Current: $("$XUI_DIR/x-ui" -v 2>/dev/null | head -1)"
-    confirml "Обновить 3x-ui до последней версии? VPN прервётся примерно на минуту, клиенты и настройки сохраняются." \
-             "Update 3x-ui to the latest version? VPN will be interrupted for about a minute; clients and settings are kept." n || return
+    confirml "Установить 3x-ui 3.13.0 и Xray 26.12.22? VPN прервётся примерно на минуту, клиенты и настройки сохраняются." \
+             "Install 3x-ui 3.13.0 and Xray 26.12.22? VPN will be interrupted for about a minute; clients and settings are kept." n || return
 
     if [[ -f "$STATE_FILE" ]]; then load_state || return 1; fi
+    local current
+    current=$("$XUI_DIR/x-ui" -v) || return 1
+    current=${current#v}
+    if [[ $current =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] && ! dpkg --compare-versions "$current" le 3.13.0; then
+        msg_wrn "Установленная панель новее. Понижение отменено." "Newer panel installed. Downgrade cancelled."
+        return 1
+    fi
     stage_release || return 1
     begin_change release || return 1
     systemctl stop x-ui || return 1
@@ -5856,8 +6077,9 @@ update_panel() (
     "$XUI_DIR/x-ui" migrate || return 1
     [[ "$(sqlite3 -readonly "$XUIDB" 'PRAGMA integrity_check;')" == ok ]] || return 1
     restart_xui
-    local expected port ready attempt
-    expected=$(sqlite3 -readonly -bail "$XUIDB" "SELECT port FROM inbounds WHERE enable=1 AND listen='127.0.0.1';") || return 1
+    local expected port ready attempt scope
+    scope=$(local_inbound_scope) || return 1
+    expected=$(sqlite3 -readonly -bail "$XUIDB" "SELECT port FROM inbounds WHERE enable=1 AND listen='127.0.0.1' $scope;") || return 1
     for attempt in {1..15}; do
         ready=y
         while read -r port; do
@@ -6010,18 +6232,23 @@ install_xpro() {
     [[ -f "$XPRO_BIN" ]] && what=$(L "обновлена" "updated")
     if [[ "$binver" == "$XPRO_VERSION" ]]; then
         confirml "Локальный файл той же версии отличается. Заменить установленную команду?" \
-                 "Local file differs at the same version. Replace the installed command?" n || return 0
+                 "Local file differs at the same version. Replace the installed command?" y || return 0
     fi
     if ( local tmp
         tmp=$(mktemp -- "$(dirname "$XPRO_BIN")/.xpro-local.XXXXXXXX") || exit 1
         trap 'rm -f -- "$tmp"' EXIT
-        install -m 755 -- "$self" "$tmp" && bash -n "$tmp" && mv -fT -- "$tmp" "$XPRO_BIN"
+        install -m 755 -- "$self" "$tmp" && bash -n "$tmp" || exit 1
+        if [[ -f $XPRO_BIN ]]; then
+            cp -p -- "$XPRO_BIN" "$tmp.bak" && mv -fT -- "$tmp.bak" "$XPRO_BIN.bak" || exit 1
+        fi
+        mv -fT -- "$tmp" "$XPRO_BIN" && cmp -s -- "$self" "$XPRO_BIN"
     ); then
         XPRO_NOTE=$(L "Команда xpro ${what}: теперь меню можно вызывать из любого места — sudo xpro" \
                       "The xpro command is ${what}: the menu can now be opened from anywhere — sudo xpro")
         msg_ok "$XPRO_NOTE"
     else
-        msg_wrn "Не удалось скопировать скрипт в ${XPRO_BIN}." "Failed to copy the script to ${XPRO_BIN}."
+        msg_wrn "Не удалось скопировать скрипт в $XPRO_BIN." "Failed to copy the script to $XPRO_BIN."
+        return 1
     fi
 }
 
@@ -6137,33 +6364,44 @@ if [[ ! -t 0 ]]; then
     exit 1
 fi
 # Два одновременных запуска (например, из двух окон SSH) испортили бы базу и конфиги друг другу.
-# Блокировка — файл с PID. Прежний вариант (flock на открытом дескрипторе) залипал: после обрыва SSH
-# дескриптор продолжали держать дочерние процессы, и скрипт больше не запускался. Теперь при старте
-# проверяется, жив ли записанный процесс и действительно ли это xpro; мёртвая блокировка перехватывается сама.
 LOCK_FILE="/run/xpro.lock"
 
 acquire_lock() {
+    local owner
     exec 9>>"$LOCK_FILE" || exit 1
-    flock -n 9 || die "Другой экземпляр xpro уже запущен." "Another xpro session is running."
+    if ! flock -n 9; then
+        owner=$(lslocks -nr -o PID,COMMAND,PATH | awk -v file="$LOCK_FILE" '$NF==file {print $1, $2; exit}')
+        if [[ -z $owner ]]; then read -r owner < "$LOCK_FILE" || owner="?"; fi
+        die "Блокировка xpro занята. PID (справочно): $owner" "xpro lock busy. PID (advisory): $owner"
+    fi
+    printf '%s\n' "$BASHPID" > "$LOCK_FILE" || exit 1
+}
+
+run_cli() {
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    # Обновляем созданные предыдущими версиями cron-скрипты при первом запуске волны.
+    if [[ -f "$GEOIP_UPDATER" ]] && ! grep -Fq 'geoip_fetch' "$GEOIP_UPDATER"; then
+        write_geoip_updater || die "Ошибка обновления GeoIP cron." "Failed to update GeoIP cron."
+    fi
+    load_lang || choose_lang       # язык спрашивается один раз, при первом запуске
+    nginx_socket_migrate || die "Не удалось перенести Unix-сокеты Nginx. Проверьте журнал nginx." \
+                               "Nginx Unix socket migration failed. Check the nginx journal."
+    if [[ -f "$DASH_NGINX_CONF" && -f "$DASH_HTPASSWD" && "$(cat /usr/local/lib/xpro-dashboard/revision 2>/dev/null)" != "$(dash_revision)" ]]; then
+        dash_upgrade || msg_wrn "Ошибка обновления дашборда. Проверьте восстановление." "Dashboard upgrade failed. Verify recovery."
+    fi
+    install_xpro || return 1
+    if [[ -f "$STATE_FILE" && ! -f "$STATE_DIR/acme-wave2-ready" ]]; then
+        ( load_state && setup_renewal_hooks ) ||
+            msg_wrn "Миграция ACME не завершена. Проверьте конфигурацию Certbot." "ACME migration incomplete. Check Certbot configuration."
+    fi
+    # Проверки обновлений при запуске нет: сетевой запрос задерживал появление меню.
+    # Она выполняется по запросу — главное меню → «Обновить систему и скрипт».
+    main_menu
 }
 
 acquire_lock
-
-# Обновляем созданные предыдущими версиями cron-скрипты при первом запуске волны.
-if [[ -f "$GEOIP_UPDATER" ]] && ! grep -Fq 'get_with_prefix_len' "$GEOIP_UPDATER"; then
-    write_geoip_updater || die "Ошибка обновления GeoIP cron." "Failed to update GeoIP cron."
-fi
-load_lang || choose_lang       # язык спрашивается один раз, при первом запуске
-nginx_socket_migrate || die "Не удалось перенести Unix-сокеты Nginx. Проверьте журнал nginx." \
-                           "Nginx Unix socket migration failed. Check the nginx journal."
-if [[ -f "$DASH_NGINX_CONF" && -f "$DASH_HTPASSWD" && "$(cat /usr/local/lib/xpro-dashboard/revision 2>/dev/null)" != "$(dash_revision)" ]]; then
-    dash_upgrade || msg_wrn "Ошибка обновления дашборда. Проверьте восстановление." "Dashboard upgrade failed. Verify recovery."
-fi
-install_xpro
-if [[ -f "$STATE_FILE" && ! -f "$STATE_DIR/acme-wave2-ready" ]]; then
-    ( load_state && setup_renewal_hooks ) ||
-        msg_wrn "Миграция ACME не завершена. Проверьте конфигурацию Certbot." "ACME migration incomplete. Check Certbot configuration."
-fi
-# Проверки обновлений при запуске нет: сетевой запрос задерживал появление меню.
-# Она выполняется по запросу — главное меню → «Обновить систему и скрипт».
-main_menu
+# Bash saves the original descriptor with close-on-exec for the duration
+# of this function. Shell transactions retain it through their EXIT traps.
+run_cli 9>&-

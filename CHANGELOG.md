@@ -1,24 +1,25 @@
-# Changelog · История изменений
+# Changelog
 
-## [1.7.0](https://github.com/sheijuro/xpro-deploy/releases/tag/v1.7.0)
+## 1.7.1 — Reliability Update
 
-### Added
+### Русский
 
-- Four admin access modes and local SSH forwarding for the 3x-ui panel and Fail2ban Dashboard.
-- Separate service status and Xray diagnostics menus, sanitized JSON export, and a bounded foreground memory recorder.
-- Optional LLMNR disablement after a compatible clean install, with a DNS check and recovery on failure.
+- Снимки Nginx и Dashboard используют относительные пути от / для совместимости с GNU Coreutils 9.1. Сохранены права, владелец, группа и время изменения.
+- При первой установке отсутствие службы Dashboard и файла ECharts обрабатывается отдельно. Загруженный ресурс проверяется по SHA-256.
+- Внешние процессы не удерживают блокировку CLI. Транзакции Bash сохраняют её во время отката.
+- GeoIP поддерживает несколько стран, независимый административный список, проверку и резерв MMDB. Снимок Nginx сохраняется до записи состояния.
+- Закреплены 3x-ui 3.13.0 и Xray-core 26.12.22. Проверяются SHA-256, размер, состав и архитектура архива, версии бинарников. Штатное меню извлекается из того же архива.
+- Редактирование больше не удаляет все Hosts. При смене протокола проверяются привязки и статистика. Удалённые узлы исключены из локальной маршрутизации.
+- Локальная команда обновляется с резервной копией. Новые пароли панели не записываются в сводку. Удаление Xpro оставляет общие пакеты, сертификаты и UFW.
 
-### Security and reliability
+### English
 
-- Dashboard moved to Unix sockets, with an unprivileged HTTP process, a restricted root broker, bcrypt for new passwords, short-lived sessions, and request throttling.
-- Nginx runtime directories moved under `/run`. In-place migration and normal reboot were verified on one test VPS.
-- XHTTP editing preserves connection settings when security stays the same and preserves the path when switching security. Nginx regeneration preserves existing WebSocket ALPN.
-- SQLite snapshot rotation keeps the latest routine backup. Copies of WAL-mode databases are normalized before rotation, and unexpected snapshot contents are retained for review.
-- Dashboard uses a responsive OLED layout with reduced-motion support. CLI shows listeners and UFW rules separately.
+- Fixed absolute-path snapshot failures with GNU Coreutils 9.1. Preserved ownership, modes and modification times.
+- Handled missing Dashboard units and assets during first install. Retained ECharts SHA-256 verification.
+- Prevented external processes from retaining the CLI lock while keeping shell rollback serialized.
+- Added multiple GeoIP countries, independent admin allowlists, MMDB validation and backup. Kept Nginx snapshots until state persistence.
+- Pinned 3x-ui 3.13.0 and Xray-core 26.12.22. Checked archive hash, size, layout, CPU type and executable versions. Used the bundled menu.
+- Preserved Hosts on edits, checked memberships and usage before protocol changes, and excluded remote nodes from local routing.
+- Backed up the replaced CLI. Stopped writing new panel passwords to the summary. Kept shared packages, certificates and UFW during Xpro removal.
 
-See the [published v1.7.0 release notes](https://github.com/sheijuro/xpro-deploy/releases/tag/v1.7.0) and the [acceptance matrix](docs/SERVER_TEST.md). Earlier releases are listed on [GitHub Releases](https://github.com/sheijuro/xpro-deploy/releases).
-
-## Repository documentation
-
-- Bilingual READMEs now cover deployment, routing, access controls, diagnostics, and recovery.
-- Added an SVG banner, two architecture diagrams per language, a screenshot checklist, contribution and security policies, and GitHub report templates.
+[Acceptance matrix](docs/SERVER_TEST.md) · [Audit](docs/AUDIT.md)

@@ -1,3 +1,16 @@
 # Local release notes. Publish release descriptions on GitHub Releases.
 /RELEASE.md
 /RELEASE.en.md
+
+.work/
+__pycache__/
+*.pyc
+*.log
+*.db
+*.sqlite*
+*.bak
+*.mmdb
+*.pem
+*.key
+state.env
+api-token
